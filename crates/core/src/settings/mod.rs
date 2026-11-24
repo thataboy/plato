@@ -450,6 +450,8 @@ pub struct ReaderSettings {
     pub min_margin_width: i32,
     pub max_margin_width: i32,
     pub line_height: f32,
+    /// Maximum uncached continuation/boundary files to paginate for chapter turns (0 disables).
+    pub chapter_page_count_extra_files: usize,
     pub continuous_fit_to_width: bool,
     pub line_height_gradient: f32,
     pub ignore_document_css: bool,
@@ -581,6 +583,7 @@ impl Default for ReaderSettings {
             min_margin_width: DEFAULT_MARGIN_WIDTH.saturating_sub(8),
             max_margin_width: DEFAULT_MARGIN_WIDTH.saturating_add(2),
             line_height: DEFAULT_LINE_HEIGHT,
+            chapter_page_count_extra_files: 1,
             continuous_fit_to_width: true,
             line_height_gradient: 0.1,
             ignore_document_css: false,
@@ -736,6 +739,23 @@ impl Default for Settings {
                     css: "font-family:serif; text-align:%textalign%; font-size:%fontsize%; line-height:%lineheight%;".to_string(),
                 },
             ],
+        }
+    }
+}
+
+#[cfg(test)]
+mod chapter_page_count_tests {
+    use super::ReaderSettings;
+
+    #[test]
+    fn continuation_budget_defaults_and_round_trips() {
+        let defaults: ReaderSettings = toml::from_str("").unwrap();
+        assert_eq!(defaults.chapter_page_count_extra_files, 1);
+        for limit in [0, 1, 4] {
+            let settings: ReaderSettings = toml::from_str(&format!("chapter-page-count-extra-files = {limit}")).unwrap();
+            let saved = toml::to_string(&settings).unwrap();
+            let restored: ReaderSettings = toml::from_str(&saved).unwrap();
+            assert_eq!(restored.chapter_page_count_extra_files, limit);
         }
     }
 }

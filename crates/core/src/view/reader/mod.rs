@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::io::prelude::*;
 use std::fs::OpenOptions;
 use std::collections::{VecDeque, BTreeMap};
-use std::cell::{RefCell, Ref};
+use std::cell::{Cell, RefCell, Ref};
 use std::mem::drop;
 use fxhash::{FxHashMap, FxHashSet};
 use chrono::Local;
@@ -88,6 +88,7 @@ struct Chapter {
     pub page: usize,
     pub progress: f32,
     pub remain: f32,
+    toc: Option<Vec<TocEntry>>,
 }
 
 impl Default for Chapter {
@@ -97,6 +98,7 @@ impl Default for Chapter {
             page: usize::MAX,
             progress: 0.0,
             remain: 0.0,
+            toc: None,
         }
     }
 }
@@ -137,6 +139,8 @@ pub struct Reader {
     time_format: String,
     dirty_clock: RefCell<bool>,
     font_size: f32,
+    chapter_page_count_extra_files: usize,
+    loading_indicator_shown: Cell<bool>,
 }
 
 #[derive(Debug)]
@@ -293,7 +297,8 @@ fn find_cut(frame: &Rectangle, y_pos: i32, scale: f32, dir: LinearDir, lines: &[
 impl Reader {
     pub fn new(rect: Rectangle, mut info: Info, hub: &Hub, context: &mut Context) -> Option<Reader> {
         let id = ID_FEEDER.next();
-        let settings = &context.settings;
+        let settings_snapshot = context.settings.clone();
+        let settings = &settings_snapshot;
         let path = context.library.home.join(&info.file.path);
         let font_size = info.reader.as_ref().and_then(|r| r.font_size)
                             .unwrap_or(settings.reader.font_size);
@@ -375,6 +380,9 @@ impl Reader {
                     set_extra_css!(doc, css, settings);
                 }
 
+                if super::loading::likely_slow(doc.pending_layout_bytes(Location::Exact(r.current_page), &[], 0)) {
+                    super::loading::show(context);
+                }
                 current_page = doc.resolve_location(Location::Exact(r.current_page))
                                   .unwrap_or_else(|| doc.resolve_location(Location::Exact(0)).unwrap());
 
@@ -410,6 +418,9 @@ impl Reader {
                 }
 
             } else {
+                if super::loading::likely_slow(doc.pending_layout_bytes(Location::Exact(0), &[], 0)) {
+                    super::loading::show(context);
+                }
                 current_page = doc.resolve_location(Location::Exact(0))?;
 
                 info.reader = Some(ReaderInfo {
@@ -455,8 +466,10 @@ impl Reader {
                 new_css_tweak: None,
                 managed_css_style: None,
                 theme: None,
+                loading_indicator_shown: Cell::new(false),
                 chapter: RefCell::new(Chapter::default()),
                 time_format: context.settings.time_format.clone(),
+                chapter_page_count_extra_files: context.settings.reader.chapter_page_count_extra_files,
                 dirty_clock: RefCell::new(false),
                 font_size,
             })
@@ -533,8 +546,10 @@ impl Reader {
             new_css_tweak: None,
             managed_css_style: None,
             theme: None,
+            loading_indicator_shown: Cell::new(false),
             chapter: RefCell::new(Chapter::default()),
             time_format: context.settings.time_format.clone(),
+            chapter_page_count_extra_files: context.settings.reader.chapter_page_count_extra_files,
             dirty_clock: RefCell::new(false),
             font_size,
         }
@@ -608,25 +623,52 @@ impl Reader {
                 ch.title = chapter.map(|(c, _, _)| c.title.clone()).unwrap_or_default();
                 ch.progress = chapter.map(|(_, p, _)| p).unwrap_or_default();
                 ch.remain = chapter.map(|(_, _, r)| r).unwrap_or_default();
+                ch.toc = rtoc;
             }
         }
         self.chapter.borrow()
     }
 
-    fn chapter_info(&self) -> (String, f32) {
-        let (title, remain) = {
-            let chapter = self.chapter();
-            (chapter.title.clone(), chapter.remain)
-        };
-        if self.synthetic {
-            // scale remain by font size
-            (title, remain * self.font_size / 6.0)
-        } else {
+    fn chapter_info(&self) -> (String, Option<f32>) {
+        let chapter = self.chapter();
+        let title = chapter.title.clone();
+        if self.info.file.kind == "epub" {
+            // Query the live layout cache, not the location-only chapter cache:
+            // reflow can change the answer without changing the source location.
+            let mut doc = self.doc.lock().unwrap();
+            let remain = chapter.toc.as_ref().and_then(|toc| {
+                doc.chapter_turns(self.current_page, toc, 0)
+            }).map(|turns| turns as f32);
             (title, remain)
+        } else {
+            (title, Some(if self.synthetic { chapter.remain * self.font_size / 6.0 } else { chapter.remain }))
         }
     }
 
-    fn go_to_page(&mut self, location: usize, record: bool, hub: &Hub, rq: &mut RenderQueue, context: &Context) {
+    fn show_loading_for(&self, loc: Location, rq: &mut RenderQueue, context: &mut Context) {
+        if self.loading_indicator_shown.get() { return; }
+        let bytes = {
+            match self.doc.try_lock() {
+                Ok(mut doc) => {
+                    let toc = self.toc().or_else(|| doc.toc()).unwrap_or_default();
+                    doc.pending_layout_bytes(loc, &toc, self.chapter_page_count_extra_files)
+                },
+                // An active prefetch can hold the document while paginating. Put
+                // feedback up before waiting for that lock on the UI thread.
+                Err(std::sync::TryLockError::WouldBlock) => super::loading::SLOW_SOURCE_BYTES,
+                Err(std::sync::TryLockError::Poisoned(error)) => panic!("{error}"),
+            }
+        };
+        if super::loading::likely_slow(bytes) {
+            super::loading::show(context);
+            self.loading_indicator_shown.set(true);
+            // Also erase feedback on unsuccessful navigation.
+            rq.add(RenderData::new(self.id, self.rect, UpdateMode::Gui));
+        }
+    }
+
+    fn go_to_page(&mut self, location: usize, record: bool, hub: &Hub, rq: &mut RenderQueue, context: &mut Context) {
+        self.show_loading_for(Location::Exact(location), rq, context);
         let loc = {
             let mut doc = self.doc.lock().unwrap();
             doc.resolve_location(Location::Exact(location))
@@ -657,8 +699,14 @@ impl Reader {
         }
     }
 
-    fn go_to_chapter(&mut self, dir: CycleDir, hub: &Hub, rq: &mut RenderQueue, context: &Context) {
+    fn go_to_chapter(&mut self, dir: CycleDir, hub: &Hub, rq: &mut RenderQueue, context: &mut Context) {
         let current_page = self.current_page;
+        let target = {
+            let mut doc = self.doc.lock().unwrap();
+            self.toc().or_else(|| doc.toc()).and_then(|toc|
+                doc.chapter_relative(current_page, dir, &toc).map(|entry| entry.location.clone()))
+        };
+        if let Some(target) = target { self.show_loading_for(target, rq, context); }
         let loc = {
             let mut doc = self.doc.lock().unwrap();
             if let Some(toc) = self.toc()
@@ -710,7 +758,7 @@ impl Reader {
         min_loc.and_then(|min| max_loc.map(|max| [min, max]))
     }
 
-    fn go_to_bookmark(&mut self, dir: CycleDir, hub: &Hub, rq: &mut RenderQueue, context: &Context) {
+    fn go_to_bookmark(&mut self, dir: CycleDir, hub: &Hub, rq: &mut RenderQueue, context: &mut Context) {
         let loc_bkm = self.info.reader.as_ref().and_then(|r| {
             match dir {
                 CycleDir::Next => r.bookmarks.range(self.current_page+1 ..)
@@ -725,7 +773,7 @@ impl Reader {
         }
     }
 
-    fn go_to_annotation(&mut self, dir: CycleDir, hub: &Hub, rq: &mut RenderQueue, context: &Context) {
+    fn go_to_annotation(&mut self, dir: CycleDir, hub: &Hub, rq: &mut RenderQueue, context: &mut Context) {
         let loc_annot = self.info.reader.as_ref().and_then(|r| {
             match dir {
                 CycleDir::Next => self.text_location_range().and_then(|[_, max]| {
@@ -748,7 +796,7 @@ impl Reader {
         }
     }
 
-    fn go_to_last_page(&mut self, hub: &Hub, rq: &mut RenderQueue, context: &Context) {
+    fn go_to_last_page(&mut self, hub: &Hub, rq: &mut RenderQueue, context: &mut Context) {
         if let Some(location) = self.history.pop_back() {
             self.go_to_page(location, false, hub, rq, context);
         }
@@ -860,6 +908,10 @@ impl Reader {
             return;
         }
 
+        self.show_loading_for(match dir {
+            CycleDir::Next => Location::Next(self.current_page),
+            CycleDir::Previous => Location::Previous(self.current_page),
+        }, rq, context);
         let current_page = self.current_page;
         let page_offset = self.view_port.page_offset;
 
@@ -1027,7 +1079,7 @@ impl Reader {
         }
     }
 
-    fn go_to_results_page(&mut self, index: usize, hub: &Hub, rq: &mut RenderQueue, context: &Context) {
+    fn go_to_results_page(&mut self, index: usize, hub: &Hub, rq: &mut RenderQueue, context: &mut Context) {
         let mut loc = None;
         if let Some(ref mut s) = self.search {
             if index < s.highlights.len() {
@@ -1046,7 +1098,7 @@ impl Reader {
         }
     }
 
-    fn go_to_results_neighbor(&mut self, dir: CycleDir, hub: &Hub, rq: &mut RenderQueue, context: &Context) {
+    fn go_to_results_neighbor(&mut self, dir: CycleDir, hub: &Hub, rq: &mut RenderQueue, context: &mut Context) {
         let loc = self.search.as_ref().and_then(|s| {
             match dir {
                 CycleDir::Next => s.highlights.range(self.current_page+1..)
@@ -1215,7 +1267,8 @@ impl Reader {
         }
     }
 
-    fn update(&mut self, update_mode: Option<UpdateMode>, hub: &Hub, rq: &mut RenderQueue, context: &Context) {
+    fn update(&mut self, update_mode: Option<UpdateMode>, hub: &Hub, rq: &mut RenderQueue, context: &mut Context) {
+        self.show_loading_for(Location::Exact(self.current_page), rq, context);
         let update_mode = update_mode.unwrap_or_else(|| self.get_update_mode(false, context));
         if update_mode == UpdateMode::Full {
             self.page_turns = 0;
@@ -1317,6 +1370,15 @@ impl Reader {
             self.cache.remove(&extremum);
         }
 
+        // Count extra files before rendering, while mutable framebuffer access is
+        // available to submit feedback. Rendering itself uses cached pages only.
+        self.show_loading_for(Location::Exact(self.current_page), rq, context);
+        {
+            let mut doc = self.doc.lock().unwrap();
+            if let Some(toc) = self.toc().or_else(|| doc.toc()) {
+                doc.chapter_turns(self.current_page, &toc, self.chapter_page_count_extra_files);
+            }
+        }
         self.update_annotations();
         self.update_noninverted_regions(context.fb.inverted());
 
@@ -2678,6 +2740,10 @@ impl Reader {
             doc.layout(width, height, font_size, CURRENT_DEVICE.dpi);
 
             if !redraw { return; }
+            if super::loading::likely_slow(doc.pending_layout_bytes(Location::Exact(self.current_page), &[], 0)) {
+                super::loading::show(context);
+                self.loading_indicator_shown.set(true);
+            }
 
             if self.synthetic {
                 let current_page = self.current_page.min(doc.pages_count() - 1);
@@ -3267,7 +3333,7 @@ impl Reader {
         self.update_tool_bar(rq, context);
     }
 
-    fn set_zoom_mode(&mut self, zoom_mode: ZoomMode, reset_page_offset: bool, hub: &Hub, rq: &mut RenderQueue, context: &Context) {
+    fn set_zoom_mode(&mut self, zoom_mode: ZoomMode, reset_page_offset: bool, hub: &Hub, rq: &mut RenderQueue, context: &mut Context) {
         if self.view_port.zoom_mode == zoom_mode {
             return;
         }
@@ -3300,7 +3366,7 @@ impl Reader {
         }
     }
 
-    fn set_scroll_mode(&mut self, scroll_mode: ScrollMode, hub: &Hub, rq: &mut RenderQueue, context: &Context) {
+    fn set_scroll_mode(&mut self, scroll_mode: ScrollMode, hub: &Hub, rq: &mut RenderQueue, context: &mut Context) {
         if self.view_port.scroll_mode == scroll_mode || self.view_port.zoom_mode != ZoomMode::FitToWidth {
             return;
         }
@@ -3309,7 +3375,7 @@ impl Reader {
         self.update(None, hub, rq, context);
     }
 
-    fn crop_margins(&mut self, index: usize, margin: &Margin, hub: &Hub, rq: &mut RenderQueue, context: &Context) {
+    fn crop_margins(&mut self, index: usize, margin: &Margin, hub: &Hub, rq: &mut RenderQueue, context: &mut Context) {
         if self.view_port.zoom_mode != ZoomMode::FitToPage {
             let Resource { pixmap, frame, .. } = self.cache.get(&index).unwrap();
             let offset = frame.min + self.view_port.page_offset;
@@ -3622,6 +3688,7 @@ impl Reader {
 
 impl View for Reader {
     fn handle_event(&mut self, evt: &Event, hub: &Hub, _bus: &mut Bus, rq: &mut RenderQueue, context: &mut Context) -> bool {
+        self.loading_indicator_shown.set(false);
         match *evt {
             Event::Gesture(GestureEvent::Rotate { quarter_turns, .. }) if quarter_turns != 0 => {
                 let (_, dir) = CURRENT_DEVICE.mirroring_scheme();
@@ -4070,8 +4137,9 @@ impl View for Reader {
                             self.go_to_page(index, true, hub, rq, context);
                         }
                     } else {
-                        let mut doc = self.doc.lock().unwrap();
                         let loc = Location::LocalUri(self.current_page, link.text.clone());
+                        self.show_loading_for(loc.clone(), rq, context);
+                        let mut doc = self.doc.lock().unwrap();
                         if let Some(location) = doc.resolve_location(loc) {
                             hub.send(Event::GoTo(location)).ok();
                         } else {
@@ -4411,6 +4479,7 @@ impl View for Reader {
                 true
             },
             Event::GoToLocation(ref location) => {
+                self.show_loading_for(location.clone(), rq, context);
                 let offset_opt = {
                     let mut doc = self.doc.lock().unwrap();
                     doc.resolve_location(location.clone())
@@ -5397,7 +5466,7 @@ impl View for Reader {
                     &BorderSpec { thickness: 0, color: GRAY10 },
                     &|x, _| if x < page_size { GRAY03 } else { GRAY10 });
             let (_, remain) = self.chapter_info();
-            let plan = font.plan(&format!("{:.1} ➤", remain),
+            let plan = font.plan(&remain.map(|r| format!("{:.*} ➤", if self.info.file.kind == "epub" { 0 } else { 1 }, r)).unwrap_or_default(),
                                           Some(label_width + margin), // allow text to exceed margin
                                           None);
             x += bar_width + gap;

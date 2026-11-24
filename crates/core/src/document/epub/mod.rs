@@ -13,7 +13,7 @@ use crate::document::{Document, Location, TextLocation, TocEntry, BoundedText, c
 use crate::unit::pt_to_px;
 use crate::geom::{Rectangle, Boundary, Edge, CycleDir};
 use super::pdf::PdfOpener;
-use super::html::dom::{XmlTree, NodeRef};
+use super::html::dom::{XmlTree, NodeRef, NodeData};
 use super::html::engine::{Page, Engine, ResourceFetcher, is_block_for_layout};
 use super::html::layout::{StyleData, LoopContext};
 use super::html::layout::{RootData, DrawState, DrawCommand, TextCommand, ImageCommand};
@@ -44,7 +44,8 @@ pub struct EpubDocument {
     engine: Engine,
     spine: Vec<Chunk>,
     cache: FxHashMap<usize, Vec<Page>>,
-    chapter_anchors: Option<(usize, AnchorOffsets)>,
+    chapter_anchors: FxHashMap<usize, AnchorOffsets>,
+    content_start_anchors: FxHashMap<usize, BTreeSet<String>>,
     ignore_document_css: bool,
     extra_css: Option<String>,
 }
@@ -57,6 +58,12 @@ struct Chunk {
 
 unsafe impl Send for EpubDocument {}
 unsafe impl Sync for EpubDocument {}
+
+// Read only: callers cannot accidentally trigger layout through page_index().
+fn cached_page_index(pages: &[Page], offset: usize) -> Option<usize> {
+    pages.iter().rposition(|page| page.first().map_or(false, |dc| dc.offset() <= offset))
+        .or_else(|| if pages.is_empty() { None } else { Some(0) })
+}
 
 impl EpubDocument {
     pub fn new<P: AsRef<Path>>(path: P) -> Result<EpubDocument, Error> {
@@ -127,7 +134,8 @@ impl EpubDocument {
             engine: Engine::new(),
             spine,
             cache: FxHashMap::default(),
-            chapter_anchors: None,
+            chapter_anchors: FxHashMap::default(),
+            content_start_anchors: FxHashMap::default(),
             ignore_document_css: false,
             extra_css: None,
         })
@@ -306,20 +314,44 @@ impl EpubDocument {
         let (index, start_offset) = self.vertebra_coordinates_from_name(name)?;
 
         if let Some(fragment) = fragment {
-            if self.chapter_anchors.as_ref().map(|(cached, _)| *cached) != Some(index) {
+            if !self.chapter_anchors.contains_key(&index) {
                 let mut text = String::new();
                 self.archive.by_name(name).ok()?.read_to_string(&mut text).ok()?;
                 let root = XmlParser::new(&text).parse();
+                self.content_start_anchors.insert(index, Self::content_start_ids(&root));
                 let mut anchors = AnchorOffsets::default();
                 Self::collect_anchors(root.root(), start_offset, &mut anchors);
                 // These are source offsets and remain valid when the book reflows.
-                self.chapter_anchors = Some((index, anchors));
+                self.chapter_anchors.insert(index, anchors);
             }
-            self.chapter_anchors.as_ref()?.1.get(fragment).copied()
+            self.chapter_anchors.get(&index)?.get(fragment).copied()
         } else {
             let page_index = self.page_index(start_offset, index, start_offset)?;
             self.cache.get(&index)?.get(page_index)?.first().map(DrawCommand::offset)
         }
+    }
+
+    // TOC comparisons need stable source positions, not future page layouts.
+    fn source_location(&mut self, location: &Location) -> Option<usize> {
+        match location {
+            Location::Exact(offset) => Some(*offset),
+            Location::Uri(uri) if uri.split_once('#').map_or(true, |(_, fragment)| fragment.is_empty()) => {
+                let (index, start) = self.vertebra_coordinates_from_name(uri.split('#').next()?)?;
+                // Preserve page-zero chapter ownership when pagination exists,
+                // without forcing layout for a future TOC target.
+                Some(self.cache.get(&index).and_then(|pages| pages.first())
+                    .and_then(|page| page.first()).map(DrawCommand::offset).unwrap_or(start))
+            },
+            Location::Uri(uri) => self.resolve_link(uri),
+            _ => None,
+        }
+    }
+
+    fn page_end_offset(&mut self, offset: usize) -> Option<usize> {
+        let (index, start) = self.vertebra_coordinates(offset)?;
+        let page = self.page_index(offset, index, start)?;
+        Some(self.cache[&index].get(page + 1).and_then(|p| p.first())
+            .map(DrawCommand::offset).unwrap_or(start + self.spine[index].size))
     }
 
     fn collect_anchors(node: NodeRef, start_offset: usize, anchors: &mut AnchorOffsets) {
@@ -331,6 +363,42 @@ impl EpubDocument {
         }
     }
 
+    // Only follow the leading element chain: even an empty preceding element
+    // may have CSS height/borders, so it must stop the proof. Never skip images,
+    // rules, tables, or text in search of a convenient heading.
+    fn content_start_ids(root: &XmlTree) -> BTreeSet<String> {
+        let mut ids = BTreeSet::new();
+        let mut node = root.root().find("body");
+        while let Some(current) = node {
+            if !matches!(current.tag_name(), Some("body" | "div" | "section" | "article" |
+                "main" | "header" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" |
+                "p" | "span" | "a" | "strong" | "em" | "b" | "i")) { break; }
+            if let Some(id) = current.attribute("id") { ids.insert(id.to_string()); }
+            node = current.children().find(|child| !matches!(child.data(), NodeData::Whitespace(_)));
+        }
+        ids
+    }
+
+    fn is_content_start_anchor(&mut self, index: usize, fragment: &str) -> bool {
+        if !self.content_start_anchors.contains_key(&index) {
+            // Bound this optional foreground work. Cache failures/large files too;
+            // a later normal layout can replace this result. No layout or fonts.
+            let mut ids = BTreeSet::new();
+            if let Ok(mut file) = self.archive.by_name(&self.spine[index].path) {
+                const MAX_SOURCE_BYTES: u64 = 256 * 1024;
+                if file.size() <= MAX_SOURCE_BYTES {
+                    let mut text = String::new();
+                    if (&mut file).take(MAX_SOURCE_BYTES + 1).read_to_string(&mut text).is_ok()
+                        && text.len() as u64 <= MAX_SOURCE_BYTES {
+                        ids = Self::content_start_ids(&XmlParser::new(&text).parse());
+                    }
+                }
+            }
+            self.content_start_anchors.insert(index, ids);
+        }
+        self.content_start_anchors[&index].contains(fragment)
+    }
+
     fn build_display_list(&mut self, index: usize, start_offset: usize) -> Vec<Page> {
         #[cfg(feature = "page-profiling")]
         let _profile = crate::tap_profile::stage("EPUB spine layout");
@@ -338,6 +406,8 @@ impl EpubDocument {
         let mut spine_dir = PathBuf::default();
 
         {
+            #[cfg(feature = "page-profiling")]
+            let _source_profile = crate::tap_profile::stage("EPUB source read and decompress");
             let path = &self.spine[index].path;
             if let Some(parent) = Path::new(path).parent() {
                 spine_dir = parent.to_path_buf();
@@ -348,8 +418,19 @@ impl EpubDocument {
             }
         }
 
+        #[cfg(feature = "page-profiling")]
+        let parse_profile = crate::tap_profile::stage("EPUB source parse and anchors");
         let mut root = XmlParser::new(&text).parse();
+        self.content_start_anchors.insert(index, Self::content_start_ids(&root));
+        // Reuse the parse already needed for layout for source anchor metadata.
+        let mut anchors = AnchorOffsets::default();
+        Self::collect_anchors(root.root(), start_offset, &mut anchors);
+        self.chapter_anchors.insert(index, anchors);
 
+        #[cfg(feature = "page-profiling")]
+        drop(parse_profile);
+        #[cfg(feature = "page-profiling")]
+        let styles_profile = crate::tap_profile::stage("EPUB stylesheet reads and parsing");
         let mut stylesheet = StyleSheet::new();
 
         if let Ok(text) = fs::read_to_string(VIEWER_STYLESHEET) {
@@ -395,7 +476,13 @@ impl EpubDocument {
             stylesheet.append(&mut css, true);
         }
 
+        #[cfg(feature = "page-profiling")]
+        drop(styles_profile);
+        #[cfg(feature = "page-profiling")]
+        let wrap_profile = crate::tap_profile::stage("EPUB block preparation");
         root.wrap_lost_inlines_with(|node| is_block_for_layout(node, &stylesheet));
+        #[cfg(feature = "page-profiling")]
+        drop(wrap_profile);
         let mut display_list = Vec::new();
 
         if let Some(body) = root.root().find("body") {
@@ -451,6 +538,96 @@ impl EpubDocument {
         display_list
     }
 
+    fn chapter_turns_impl(&mut self, offset: usize, toc: &[TocEntry], max_extra_files: usize, perform_layout: bool) -> Option<usize> {
+        let (current_chunk, _) = self.vertebra_coordinates(offset)?;
+        let pages = self.cache.get(&current_chunk)?;
+        let current = cached_page_index(pages, offset)?;
+        // A heading anywhere on the visible page belongs to the current chapter,
+        // matching chapter(). The next heading page is excluded from the count.
+        let mut boundary = (self.spine.len(), 0);
+        let mut has_chapter = false;
+        let mut pending: Vec<&TocEntry> = toc.iter().collect();
+        let mut entries = Vec::new();
+        while let Some(entry) = pending.pop() {
+            pending.extend(entry.children.iter());
+            // Targets outside the spine (including external links and empty TOC
+            // container entries) cannot delimit the reading sequence.
+            let Location::Uri(uri) = &entry.location else { continue };
+            let name = uri.split('#').next()?;
+            if let Some((chunk, _)) = self.vertebra_coordinates_from_name(name) {
+                entries.push((chunk, entry));
+            }
+        }
+        entries.sort_by_key(|(chunk, _)| *chunk);
+        let mut boundary_needs_layout = false;
+        let mut invalid = Vec::new();
+        for (_, entry) in entries {
+            let Location::Uri(uri) = &entry.location else { continue };
+            let (name, fragment) = uri.split_once('#')
+                .map_or((uri.as_str(), None), |(name, fragment)| (name, Some(fragment)));
+            let (chunk, _) = self.vertebra_coordinates_from_name(name)?;
+            if chunk < current_chunk {
+                has_chapter = true;
+                continue;
+            }
+            if chunk > boundary.0 || (chunk == boundary.0 && boundary.1 == 0) { continue; }
+            if invalid.iter().any(|&bad| bad < chunk &&
+                (bad < boundary.0 || (bad == boundary.0 && boundary.1 != 0))) { return None; }
+            let page = if let Some(fragment) = fragment.filter(|f| !f.is_empty()) {
+                let cached = self.chapter_anchors.get(&chunk).and_then(|anchors| anchors.get(fragment))
+                    .and_then(|anchor| self.cache.get(&chunk).and_then(|pages| cached_page_index(pages, *anchor)));
+                if let Some(page) = cached { page }
+                else if chunk > current_chunk && self.is_content_start_anchor(chunk, fragment) { 0 }
+                else if chunk > current_chunk && self.resolve_link(uri).is_some() {
+                    // The anchor exists, but only pagination can locate its screen.
+                    // Plan that file together with the entire continuation gap.
+                    usize::MAX
+                } else {
+                    invalid.push(chunk);
+                    continue;
+                }
+            } else { 0 };
+            if (chunk, page) <= (current_chunk, current) {
+                has_chapter = true;
+            } else if (chunk, page) < boundary {
+                boundary = (chunk, page);
+                boundary_needs_layout = page == usize::MAX;
+            }
+        }
+        if !has_chapter || invalid.iter().any(|&chunk| {
+            chunk < boundary.0 || (chunk == boundary.0 && boundary.1 != 0)
+        }) { return None; }
+        // Preflight every missing continuation AND boundary file. Repeated
+        // redraws cannot gradually exceed the configured allowance.
+        let end = boundary.0 + usize::from(boundary.1 > 0);
+        let missing: Vec<usize> = (current_chunk + 1..end)
+            .filter(|index| !self.cache.contains_key(index)).collect();
+        if missing.len() > max_extra_files { return None; }
+        if !perform_layout {
+            return Some(missing.iter().map(|&index| self.spine[index].size).sum());
+        }
+        if !missing.is_empty() {
+            self.engine.load_fonts();
+            for index in missing {
+                let pages = self.build_display_list(index, self.offset(index));
+                self.cache.insert(index, pages);
+            }
+        }
+        if boundary_needs_layout {
+            // Resolve all anchors in the newly cached boundary file using exactly
+            // the same page ownership convention as ordinary chapter navigation.
+            return self.chapter_turns(offset, toc, 0);
+        }
+        let mut remaining = 0;
+        for chunk in current_chunk..=boundary.0.min(self.spine.len() - 1) {
+            let start = if chunk == current_chunk { current + 1 } else { 0 };
+            let end = if chunk == boundary.0 { boundary.1 }
+                      else { self.cache.get(&chunk)?.len() };
+            remaining += end.saturating_sub(start);
+        }
+        Some(remaining)
+    }
+
     pub fn categories(&self) -> BTreeSet<String> {
         let mut result = BTreeSet::new();
 
@@ -480,7 +657,7 @@ impl EpubDocument {
         for entry in toc {
             if let Location::Uri(ref uri) = entry.location {
                 if uri.starts_with(path) {
-                    if let Some(entry_offset) = self.resolve_location(entry.location.clone()) {
+                    if let Some(entry_offset) = self.source_location(&entry.location) {
                         if entry_offset < offset && (chap_before.is_none() || entry_offset > *offset_before) {
                             *chap_before = Some(entry);
                             *offset_before = entry_offset;
@@ -509,13 +686,13 @@ impl EpubDocument {
 
             if let Some(chap) = chap {
                 if entry.index < chap.index {
-                    let entry_offset = self.resolve_location(entry.location.clone())?;
+                    let entry_offset = self.source_location(&entry.location)?;
                     if entry_offset < start_offset || entry_offset >= end_offset {
                         return Some(entry)
                     }
                 }
             } else {
-                let entry_offset = self.resolve_location(entry.location.clone())?;
+                let entry_offset = self.source_location(&entry.location)?;
                 if entry_offset < start_offset {
                     return Some(entry);
                 }
@@ -528,13 +705,13 @@ impl EpubDocument {
         for entry in toc {
             if let Some(chap) = chap {
                 if entry.index > chap.index {
-                    let entry_offset = self.resolve_location(entry.location.clone())?;
+                    let entry_offset = self.source_location(&entry.location)?;
                     if entry_offset < start_offset || entry_offset >= end_offset {
                         return Some(entry)
                     }
                 }
             } else {
-                let entry_offset = self.resolve_location(entry.location.clone())?;
+                let entry_offset = self.source_location(&entry.location)?;
                 if entry_offset >= end_offset {
                     return Some(entry);
                 }
@@ -700,8 +877,7 @@ impl Document for EpubDocument {
     fn chapter<'a>(&mut self, offset: usize, toc: &'a [TocEntry]) -> Option<(&'a TocEntry, f32, f32)> {
         #[cfg(feature = "page-profiling")]
         let _profile = crate::tap_profile::stage("EPUB chapter lookup");
-        let next_offset = self.resolve_location(Location::Next(offset))
-                              .unwrap_or(usize::MAX);
+        let next_offset = self.page_end_offset(offset).unwrap_or(usize::MAX);
         let (index, start_offset) = self.vertebra_coordinates(offset)?;
         let path = self.spine[index].path.clone();
         let mut end_offset = start_offset + self.spine[index].size;
@@ -750,9 +926,54 @@ impl Document for EpubDocument {
         }
     }
 
+    fn chapter_turns(&mut self, offset: usize, toc: &[TocEntry], max_extra_files: usize) -> Option<usize> {
+        self.chapter_turns_impl(offset, toc, max_extra_files, true)
+    }
+
+    fn pending_layout_bytes(&mut self, loc: Location, toc: &[TocEntry], max_extra_files: usize) -> usize {
+        if let Location::LocalUri(offset, uri) = &loc {
+            let Some((index, _)) = self.vertebra_coordinates(*offset) else { return 0 };
+            let path = &self.spine[index].path;
+            let uri = if uri.starts_with('#') { format!("{path}{uri}") }
+                else { Path::new(path).parent().unwrap_or_else(|| Path::new(""))
+                    .join(uri).normalize().to_string_lossy().into_owned() };
+            return self.pending_layout_bytes(Location::Uri(uri), toc, max_extra_files);
+        }
+        let coordinates = match loc {
+            Location::Exact(offset) | Location::Next(offset) | Location::Previous(offset) => {
+                self.vertebra_coordinates(offset)
+            },
+            Location::Uri(ref uri) => self.vertebra_coordinates_from_name(uri.split('#').next().unwrap_or("")),
+            Location::LocalUri(offset, _) => self.vertebra_coordinates(offset),
+        };
+        let Some((mut index, start)) = coordinates else { return 0 };
+        if !self.cache.contains_key(&index) { return self.spine[index].size; }
+        let offset = match loc {
+            Location::Exact(offset) => offset,
+            Location::Next(offset) | Location::Previous(offset) => {
+                let pages = &self.cache[&index];
+                let page = cached_page_index(pages, offset).unwrap_or(0);
+                let next = matches!(loc, Location::Next(_));
+                if next && page + 1 < pages.len() { pages[page + 1][0].offset() }
+                else if !next && page > 0 { pages[page - 1][0].offset() }
+                else {
+                    if next { index += 1; }
+                    else if index > 0 { index -= 1; }
+                    else { return 0; }
+                    if index >= self.spine.len() { return 0; }
+                    if !self.cache.contains_key(&index) { return self.spine[index].size; }
+                    let pages = &self.cache[&index];
+                    if next { pages[0][0].offset() } else { pages.last().unwrap()[0].offset() }
+                }
+            },
+            Location::Uri(ref uri) => self.resolve_link(uri).unwrap_or(start),
+            Location::LocalUri(_, _) => start,
+        };
+        self.chapter_turns_impl(offset, toc, max_extra_files, false).unwrap_or(0)
+    }
+
     fn chapter_relative<'a>(&mut self, offset: usize, dir: CycleDir, toc: &'a [TocEntry]) -> Option<&'a TocEntry> {
-        let next_offset = self.resolve_location(Location::Next(offset))
-                              .unwrap_or(usize::MAX);
+        let next_offset = self.page_end_offset(offset).unwrap_or(usize::MAX);
         let chap = self.chapter(offset, toc).map(|(c, _, _)| c);
 
         match dir {
@@ -1059,4 +1280,240 @@ impl Document for EpubDocument {
     fn has_synthetic_page_numbers(&self) -> bool {
         true
     }
+}
+
+#[cfg(test)]
+mod chapter_turn_tests {
+    use super::*;
+
+    fn document() -> EpubDocument {
+        let mut doc = EpubDocument::new(concat!(env!("CARGO_MANIFEST_DIR"),
+            "/../../contrib/unicode_test.epub")).unwrap();
+        doc.spine = (0..3).map(|i| Chunk { path: format!("{i}.xhtml"), size: 100 }).collect();
+        doc.cache.clear();
+        doc.chapter_anchors.clear();
+        doc.cache.insert(0, vec![vec![DrawCommand::Marker(10)],
+            vec![DrawCommand::Marker(30)], vec![DrawCommand::Marker(60)]]);
+        doc
+    }
+
+    fn toc(uris: &[&str]) -> Vec<TocEntry> {
+        uris.iter().enumerate().map(|(index, uri)| TocEntry {
+            title: uri.to_string(), location: Location::Uri(uri.to_string()),
+            index, children: Vec::new(),
+        }).collect()
+    }
+
+    #[test]
+    fn cached_chapter_counts_down_to_zero_without_loading_next_file() {
+        let mut doc = document();
+        let toc = toc(&["0.xhtml", "1.xhtml", "2.xhtml#uncached"]);
+        assert_eq!(doc.chapter_turns(10, &toc, 0), Some(2));
+        assert_eq!(doc.chapter_turns(30, &toc, 0), Some(1));
+        assert_eq!(doc.chapter_turns(60, &toc, 0), Some(0));
+        assert_eq!(doc.cache.len(), 1);
+    }
+
+    #[test]
+    fn anchor_on_visible_page_starts_that_chapter() {
+        let mut doc = document();
+        doc.chapter_anchors.insert(0, [("heading".into(), 45)].into_iter().collect());
+        let toc = toc(&["0.xhtml", "0.xhtml#heading", "1.xhtml"]);
+        assert_eq!(doc.chapter_turns(10, &toc, 0), Some(0));
+        assert_eq!(doc.chapter_turns(30, &toc, 0), Some(1));
+    }
+
+    #[test]
+    fn missing_layout_or_anchor_stays_blank() {
+        let mut doc = document();
+        assert_eq!(doc.chapter_turns(10, &toc(&["0.xhtml", "1.xhtml#heading"]), 0), None);
+        assert_eq!(doc.chapter_turns(10, &toc(&["0.xhtml", "2.xhtml"]), 0), None);
+        assert_eq!(doc.chapter_turns(10, &[], 0), None);
+        doc.cache.clear();
+        assert_eq!(doc.chapter_turns(10, &toc(&["0.xhtml", "1.xhtml"]), 0), None);
+    }
+
+    #[test]
+    fn cached_continuation_files_and_final_chapter() {
+        let mut doc = document();
+        doc.cache.insert(1, vec![vec![DrawCommand::Marker(110)], vec![DrawCommand::Marker(150)]]);
+        assert_eq!(doc.chapter_turns(10, &toc(&["0.xhtml", "2.xhtml"]), 0), Some(4));
+        doc.cache.insert(2, vec![vec![DrawCommand::Marker(210)]]);
+        assert_eq!(doc.chapter_turns(150, &toc(&["0.xhtml"]), 0), Some(1));
+        assert_eq!(doc.chapter_turns(210, &toc(&["0.xhtml"]), 0), Some(0));
+        doc.chapter_anchors.insert(1, [("heading".into(), 160)].into_iter().collect());
+        assert_eq!(doc.chapter_turns(10, &toc(&["0.xhtml", "1.xhtml#heading"]), 0), Some(3));
+    }
+    #[test]
+    fn content_start_proof_does_not_skip_preceding_elements_or_text() {
+        let ids = |body: &str| EpubDocument::content_start_ids(
+            &XmlParser::new(&format!("<html><body>{body}</body></html>")).parse());
+        assert!(ids("  <!-- comment --> <div><h1 id='start'>Title</h1></div>").contains("start"));
+        for prefix in ["Preface", "<img src='cover.jpg'/>", "<hr/>", "<div/>", "<p>Earlier</p>", "<br/>"] {
+            assert!(!ids(&format!("{prefix}<h1 id='later'>Title</h1>")).contains("later"));
+        }
+        assert!(!ids("<h1>Title <span id='later'>continued</span></h1>").contains("later"));
+    }
+
+    #[test]
+    fn source_probe_reads_real_epub_without_pagination_and_survives_reflow() {
+        let mut doc = EpubDocument::new(concat!(env!("CARGO_MANIFEST_DIR"),
+            "/../../contrib/unicode_test.epub")).unwrap();
+        let index = doc.spine.iter().position(|chunk| chunk.path == "OEBPS/text/ch001.xhtml").unwrap();
+        assert!(doc.is_content_start_anchor(index, "unicode-test"));
+        assert!(!doc.is_content_start_anchor(index, "missing"));
+        assert!(doc.cache.is_empty());
+        doc.layout(600, 800, 14.0, 167);
+        assert!(doc.content_start_anchors[&index].contains("unicode-test"));
+    }
+
+    #[test]
+    fn start_anchor_counts_without_loading_next_layout() {
+        let mut doc = document();
+        doc.content_start_anchors.insert(1, ["start".to_string()].into_iter().collect());
+        assert_eq!(doc.chapter_turns(10, &toc(&["0.xhtml", "1.xhtml#start"]), 0), Some(2));
+        assert_eq!(doc.cache.len(), 1);
+        // Actual pagination, if available, takes precedence over the shortcut.
+        doc.cache.insert(1, vec![vec![DrawCommand::Marker(110)], vec![DrawCommand::Marker(150)]]);
+        doc.chapter_anchors.insert(1, [("start".into(), 160)].into_iter().collect());
+        assert_eq!(doc.chapter_turns(10, &toc(&["0.xhtml", "1.xhtml#start"]), 0), Some(3));
+    }
+
+    #[test]
+    fn unrelated_bad_targets_do_not_hide_a_known_boundary() {
+        let mut doc = document();
+        assert_eq!(doc.chapter_turns(10, &toc(&["outside.xhtml#bad", "0.xhtml", "1.xhtml", "2.xhtml#bad"]), 0), Some(2));
+        // Same-file unknown targets do not invalidate a known page-zero boundary.
+        assert_eq!(doc.chapter_turns(10, &toc(&["0.xhtml", "1.xhtml#bad", "1.xhtml"]), 0), Some(2));
+        // An ambiguous target inside the relevant file must still stay blank.
+        assert_eq!(doc.chapter_turns(10, &toc(&["0.xhtml", "0.xhtml#bad", "1.xhtml"]), 0), None);
+        assert_eq!(doc.cache.len(), 1);
+    }
+
+    #[test]
+    fn ambiguous_boundary_does_not_probe_unrelated_later_files() {
+        let mut doc = document();
+        assert_eq!(doc.chapter_turns(10, &toc(&["0.xhtml", "1.xhtml#bad", "2.xhtml#bad"]), 0), None);
+        assert!(doc.content_start_anchors.contains_key(&1));
+        assert!(!doc.content_start_anchors.contains_key(&2));
+        assert_eq!(doc.cache.len(), 1);
+    }
+
+    fn continuation_document() -> EpubDocument {
+        source_document("<html><body><p>Continuation text.</p></body></html>")
+    }
+
+    fn source_document(markup: &str) -> EpubDocument {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!("plato-chapter-budget-{}-{}.zip",
+            std::process::id(), NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        let file = fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).unwrap();
+        let mut archive = zip::ZipWriter::new(file);
+        for index in 0..3 {
+            archive.start_file(format!("{index}.xhtml"), SimpleFileOptions::default()).unwrap();
+            archive.write_all(markup.as_bytes()).unwrap();
+        }
+        let file = archive.finish().unwrap();
+        let mut doc = document();
+        doc.archive = ZipArchive::new(file).unwrap();
+        fs::remove_file(path).unwrap();
+        doc.engine.load_test_fonts();
+        doc
+    }
+
+    #[test]
+    fn one_extra_file_is_laid_out_and_reused() {
+        let mut doc = continuation_document();
+        let toc = toc(&["0.xhtml", "2.xhtml"]);
+        assert_eq!(doc.chapter_turns(10, &toc, 0), None);
+        assert_eq!(doc.cache.len(), 1);
+        assert_eq!(doc.chapter_turns(10, &toc, 1), Some(3));
+        assert_eq!(doc.cache.len(), 2);
+        assert!(!doc.cache.contains_key(&2));
+        // Cached continuations are free, even with the feature disabled afterward.
+        assert_eq!(doc.chapter_turns(10, &toc, 0), Some(3));
+    }
+
+    #[test]
+    fn budget_is_all_or_nothing_and_resets_after_reflow() {
+        let mut doc = continuation_document();
+        let toc = toc(&["0.xhtml"]);
+        for _ in 0..3 {
+            assert_eq!(doc.chapter_turns(10, &toc, 1), None);
+            assert_eq!(doc.cache.len(), 1);
+        }
+        assert_eq!(doc.chapter_turns(10, &toc, 2), Some(4));
+        assert_eq!(doc.cache.len(), 3);
+        doc.layout(600, 800, 18.0, 167);
+        doc.engine.load_test_fonts();
+        let pages = doc.build_display_list(0, 0);
+        let offset = pages[0][0].offset();
+        doc.cache.insert(0, pages);
+        assert_eq!(doc.chapter_turns(offset, &toc, 1), None);
+        assert_eq!(doc.cache.len(), 1);
+        assert_eq!(doc.chapter_turns(offset, &toc, 2), Some(2));
+    }
+
+    #[test]
+    fn ambiguous_end_anchor_does_not_spend_continuation_budget() {
+        let mut doc = continuation_document();
+        assert_eq!(doc.chapter_turns(10, &toc(&["0.xhtml", "2.xhtml#unknown"]), 5), None);
+        assert_eq!(doc.cache.len(), 1);
+    }
+
+    #[test]
+    fn non_start_boundary_uses_budget_and_counts_only_pages_before_heading() {
+        let mut doc = source_document("<html><body><p>Before</p><p id='middle' style='page-break-before:always'>Boundary</p></body></html>");
+        let toc = toc(&["0.xhtml", "1.xhtml#middle"]);
+        let bytes = doc.spine[1].size;
+        assert_eq!(doc.pending_layout_bytes(Location::Exact(10), &toc, 0), 0);
+        assert_eq!(doc.pending_layout_bytes(Location::Exact(10), &toc, 1), bytes);
+        assert_eq!(doc.cache.len(), 1);
+        assert_eq!(doc.chapter_turns(10, &toc, 0), None);
+        assert_eq!(doc.chapter_turns(10, &toc, 1), Some(3));
+        assert_eq!(doc.cache[&1].len(), 2);
+        assert!(!doc.cache.contains_key(&2));
+        assert_eq!(doc.pending_layout_bytes(Location::Exact(10), &toc, 1), 0);
+        assert_eq!(doc.chapter_turns(10, &toc, 0), Some(3));
+    }
+
+    #[test]
+    fn continuation_and_boundary_share_one_atomic_budget() {
+        let mut doc = source_document("<html><body><p>Before</p><p id='middle' style='page-break-before:always'>Boundary</p></body></html>");
+        let toc = toc(&["0.xhtml", "2.xhtml#middle"]);
+        for _ in 0..3 {
+            assert_eq!(doc.pending_layout_bytes(Location::Exact(10), &toc, 1), 0);
+            assert_eq!(doc.chapter_turns(10, &toc, 1), None);
+            assert_eq!(doc.cache.len(), 1);
+        }
+        assert_eq!(doc.chapter_turns(10, &toc, 2), Some(5));
+        assert_eq!(doc.cache.len(), 3);
+    }
+
+    #[test]
+    fn predictor_follows_next_previous_and_links_without_layout() {
+        let mut doc = document();
+        assert_eq!(doc.pending_layout_bytes(Location::Next(10), &[], 0), 0);
+        assert_eq!(doc.pending_layout_bytes(Location::Next(60), &[], 0), 100);
+        assert_eq!(doc.pending_layout_bytes(Location::Uri("1.xhtml#heading".into()), &[], 0), 100);
+        assert_eq!(doc.pending_layout_bytes(Location::LocalUri(10, "1.xhtml#heading".into()), &[], 0), 100);
+        doc.cache.insert(1, vec![vec![DrawCommand::Marker(110)]]);
+        doc.cache.remove(&0);
+        assert_eq!(doc.pending_layout_bytes(Location::Previous(110), &[], 0), 100);
+        assert_eq!(doc.cache.len(), 1);
+    }
+
+    #[test]
+    fn chapter_metadata_does_not_paginate_next_file() {
+        let mut doc = continuation_document();
+        let toc = toc(&["0.xhtml", "1.xhtml"]);
+        assert_eq!(doc.chapter(10, &toc).unwrap().1, 0.0);
+        assert!(doc.chapter(60, &toc).is_some());
+        assert!(matches!(&doc.chapter_relative(60, CycleDir::Next, &toc).unwrap().location,
+            Location::Uri(uri) if uri == "1.xhtml"));
+        assert_eq!(doc.cache.len(), 1);
+    }
+
 }

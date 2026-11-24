@@ -489,8 +489,7 @@ pub fn run() -> Result<(), Error> {
         wait_for_all(&mut updating, &mut context);
     }
     let mut view: Box<dyn View> = Box::new(Home::new(context.fb.rect(), &tx, &mut rq, &mut context)?);
-    let mut resuming = startup_book.is_some();
-    if resuming {
+    if startup_book.is_some() {
         // Keep the library as the Back destination without drawing it on startup.
         rq.clear();
     }
@@ -1029,7 +1028,6 @@ pub fn run() -> Result<(), Error> {
                 view.handle_event(&Event::ToggleFrontlight, &tx, &mut bus, &mut rq, &mut context);
             },
             Event::Open(info) => {
-                let resume = std::mem::take(&mut resuming);
                 let rotation = context.display.rotation;
                 let dithered = context.fb.dithered();
                 if let Some(reader_info) = info.reader.as_ref() {
@@ -1072,9 +1070,7 @@ pub fn run() -> Result<(), Error> {
                         }
                     }
                     context.fb.set_dithered(dithered);
-                    if resume {
-                        rq.add(RenderData::new(view.id(), *view.rect(), UpdateMode::Full));
-                    }
+                    rq.add(RenderData::new(view.id(), *view.rect(), UpdateMode::Full));
                     handle_event(view.as_mut(), &Event::Invalid(path), &tx, &mut bus, &mut rq, &mut context);
                 }
             },

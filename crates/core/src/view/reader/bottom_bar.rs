@@ -23,7 +23,7 @@ pub struct BottomBar {
 }
 
 impl BottomBar {
-    pub fn new(rect: Rectangle, current_page: usize, pages_count: usize, title: String, progress: f32, neighbors: &Neighbors, synthetic: bool) -> BottomBar {
+    pub fn new(rect: Rectangle, current_page: usize, pages_count: usize, title: String, progress: Option<f32>, neighbors: &Neighbors, synthetic: bool) -> BottomBar {
         let id = ID_FEEDER.next();
         let mut children = Vec::new();
         let side = rect.height() as i32;
@@ -51,8 +51,7 @@ impl BottomBar {
 
         let chapter_label = ChapterLabel::new(chapter_rect,
                                               title,
-                                              progress,
-                                              synthetic);
+                                              progress);
         children.push(Box::new(chapter_label) as Box<dyn View>);
 
         let page_label = PageLabel::new(rect![pt!(rect.max.x - side - page_width, rect.min.y),
@@ -96,7 +95,7 @@ impl BottomBar {
         self
     }
 
-    pub fn update_chapter_label(&mut self, title: String, progress: f32, rq: &mut RenderQueue) {
+    pub fn update_chapter_label(&mut self, title: String, progress: Option<f32>, rq: &mut RenderQueue) {
         let chapter_label = self.child_mut(1).downcast_mut::<ChapterLabel>().unwrap();
         chapter_label.update(title, progress, rq);
     }

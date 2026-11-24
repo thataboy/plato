@@ -94,6 +94,11 @@ impl Engine {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn load_test_fonts(&mut self) {
+        self.fonts = Some(default_fonts(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts")).unwrap());
+    }
+
     #[inline]
     pub fn load_fonts(&mut self) {
         if self.fonts.is_none() {

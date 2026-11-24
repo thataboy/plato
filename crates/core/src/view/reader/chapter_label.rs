@@ -12,23 +12,21 @@ pub struct ChapterLabel {
     rect: Rectangle,
     children: Vec<Box<dyn View>>,
     title: String,
-    remain: f32,
-    synthetic: bool,
+    remain: Option<f32>,
 }
 
 impl ChapterLabel {
-    pub fn new(rect: Rectangle, title: String, remain: f32, synthetic: bool)  -> ChapterLabel {
+    pub fn new(rect: Rectangle, title: String, remain: Option<f32>)  -> ChapterLabel {
         ChapterLabel {
             id: ID_FEEDER.next(),
             rect,
             children: Vec::new(),
             title,
             remain,
-            synthetic,
         }
     }
 
-    pub fn update(&mut self, title: String, remain: f32, rq: &mut RenderQueue) {
+    pub fn update(&mut self, title: String, remain: Option<f32>, rq: &mut RenderQueue) {
         self.title = title;
         self.remain = remain;
         rq.add(RenderData::new(self.id, self.rect, UpdateMode::Gui));
@@ -55,9 +53,7 @@ impl View for ChapterLabel {
             let padding = font.em() as i32 / 3;
             let max_width = self.rect.width().saturating_sub(2 * padding as u32) as i32;
             let max_progress_width = max_width;
-            let progress_plan = font.plan(&format!(" ({1:.0$} ➤)",
-                                                   if self.synthetic {1} else {0},
-                                                   self.remain),
+            let progress_plan = font.plan(&self.remain.map(|r| format!(" ({:.0} ➤)", r)).unwrap_or_default(),
                                           Some(max_progress_width),
                                           None);
             let max_title_width = max_width - progress_plan.width;
