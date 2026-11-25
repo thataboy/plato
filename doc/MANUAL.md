@@ -183,6 +183,11 @@ pagination: the default is `1`; `0` uses existing page layouts only. Continuatio
 files and a file containing the next chapter's anchor share this allowance. If
 the whole required gap exceeds it, no extra files are paginated. Reflow clears
 page layouts, so the work may be repeated after changing reading settings.
+Counts that need extra files are calculated after the page is displayed, on a
+separate document worker. The count stays blank until ready, then the footer
+updates. The worker reuses its layouts while the book and reading settings stay
+the same; it never locks the document used for page navigation. Results for an
+older page or layout are discarded. Background counting does not show the timer.
 
 A centered timer sized to `max(screen width, screen height) / 15` appears before EPUB loading/navigation predicted to take
 roughly 150 ms or longer. The prediction uses uncached HTML size; actual time
