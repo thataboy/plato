@@ -1147,6 +1147,9 @@ pub struct Font {
     // lowercase and uppercase x heights
     pub x_heights: (u32, u32),
     space_codepoint: u32,
+    // Repeated words and punctuation dominate EPUB shaping calls. Keep this
+    // per face and size; long strings and custom OpenType features bypass it.
+    plan_cache: FxHashMap<String, RenderPlan>,
 }
 
 impl FontOpener {
@@ -1175,7 +1178,8 @@ impl FontOpener {
             let x_heights = (0, 0);
             let space_codepoint = FT_Get_Char_Index(face, ' ' as libc::c_ulong);
             Ok(Font { lib: self.0.clone(), face, font,
-                      size: 0, dpi: 0, ellipsis, x_heights, space_codepoint })
+                      size: 0, dpi: 0, ellipsis, x_heights, space_codepoint,
+                      plan_cache: FxHashMap::default() })
         }
     }
 
@@ -1191,7 +1195,8 @@ impl FontOpener {
             let x_heights = (0, 0);
             let space_codepoint = FT_Get_Char_Index(face, ' ' as libc::c_ulong);
             Ok(Font { lib: self.0.clone(), face, font,
-                      size: 0, dpi: 0, ellipsis, x_heights, space_codepoint })
+                      size: 0, dpi: 0, ellipsis, x_heights, space_codepoint,
+                      plan_cache: FxHashMap::default() })
         }
     }
 }
@@ -1224,6 +1229,7 @@ impl Font {
 
         self.size = size;
         self.dpi = dpi;
+        self.plan_cache.clear();
 
         unsafe {
             let ret = FT_Set_Char_Size(self.face, size as FtF26Dot6, 0, dpi as libc::c_uint, 0);
@@ -1244,6 +1250,7 @@ impl Font {
     }
 
     pub fn set_variations(&mut self, specs: &[&str]) {
+        self.plan_cache.clear();
         unsafe {
             let mut varia = ptr::null_mut();
             let ret = FT_Get_MM_Var(self.face, &mut varia);
@@ -1340,6 +1347,7 @@ impl Font {
             FT_Done_MM_Var(self.lib.0, varia);
         }
 
+        if found { self.plan_cache.clear(); }
         found
     }
 
@@ -1397,10 +1405,15 @@ impl Font {
     }
 
     pub fn plan<S: AsRef<str>>(&mut self, text: S, max_width: Option<i32>, features: Option<&[String]>) -> RenderPlan {
+        let text = text.as_ref();
+        let cacheable = max_width.is_none() && features.is_none() && text.len() <= 48;
+        if cacheable {
+            if let Some(plan) = self.plan_cache.get(text) { return plan.clone(); }
+        }
         unsafe {
             let buf = hb_buffer_create();
-            hb_buffer_add_utf8(buf, text.as_ref().as_ptr() as *const libc::c_char,
-                               text.as_ref().len() as libc::c_int, 0, -1);
+            hb_buffer_add_utf8(buf, text.as_ptr() as *const libc::c_char,
+                               text.len() as libc::c_int, 0, -1);
 
             // If the direction is RTL, the clusters are given in reverse order.
             hb_buffer_set_direction(buf, HB_DIRECTION_LTR);
@@ -1454,7 +1467,7 @@ impl Font {
                 render_plan.glyphs.push(glyph);
             }
 
-            self.patch(text.as_ref(), &features_vec, &mut render_plan, missing_glyphs, buf);
+            self.patch(text, &features_vec, &mut render_plan, missing_glyphs, buf);
 
             hb_buffer_destroy(buf);
 
@@ -1462,6 +1475,12 @@ impl Font {
                 self.crop_right(&mut render_plan, mw);
             }
 
+            if cacheable {
+                // Bound the cache even for books with many distinct names or
+                // words. Clearing keeps lookup and memory behavior predictable.
+                if self.plan_cache.len() >= 2048 { self.plan_cache.clear(); }
+                self.plan_cache.insert(text.to_string(), render_plan.clone());
+            }
             render_plan
         }
     }
@@ -1826,6 +1845,27 @@ impl Drop for Font {
             FT_Done_Face(self.face);
             if !self.font.is_null() {
                 hb_font_destroy(self.font);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod plan_cache_tests {
+    use super::*;
+
+    #[test]
+    fn cached_plans_match_fresh_shaping_and_size_changes() {
+        let opener = FontOpener::new().unwrap();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fonts/LibertinusSerif-Regular.otf");
+        let mut font = opener.open(path).unwrap();
+        for size in [900, 1200] {
+            font.set_size(size, 300);
+            for word in ["chapter", "chapter", "résumé", "—", "office"] {
+                let cached = font.plan(word, None, None);
+                font.plan_cache.clear();
+                let fresh = font.plan(word, None, None);
+                assert_eq!(format!("{cached:?}"), format!("{fresh:?}"));
             }
         }
     }
