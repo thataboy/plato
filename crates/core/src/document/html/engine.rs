@@ -1093,6 +1093,8 @@ impl Engine {
     }
 
     fn make_paragraph_items(&mut self, inlines: &[InlineMaterial], parent_style: &StyleData, line_width: i32, resource_fetcher: &mut dyn ResourceFetcher) -> (Vec<ParagraphItem<ParagraphElement>>, Vec<FloatElement>) {
+        #[cfg(feature = "layout-profiling")]
+        let _span = tracing::trace_span!("paragraph_items").entered();
         let mut items = Vec::new();
         let mut floats = Vec::new();
         let big_stretch = 3 * {
@@ -1469,6 +1471,8 @@ impl Engine {
     }
 
     fn place_paragraphs(&mut self, inlines: &[InlineMaterial], style: &StyleData, root_data: &RootData, markers: &[usize], resource_fetcher: &mut dyn ResourceFetcher, draw_state: &mut DrawState, rects: &mut Vec<Option<Rectangle>>, display_list: &mut Vec<Page>) {
+        #[cfg(feature = "layout-profiling")]
+        let _span = tracing::trace_span!("place_paragraphs").entered();
         let line_width = style.end_x - style.start_x;
         let (mut items, floats) = self.make_paragraph_items(inlines, style, line_width, resource_fetcher);
         if !floats.is_empty() && !items.iter().any(|item| matches!(item, ParagraphItem::Box { width, .. } if *width > 0)) {
@@ -2035,6 +2039,8 @@ impl Engine {
     }
 
     fn hyphenate_paragraph(&mut self, style: &StyleData, dictionary: &Standard, items: Vec<ParagraphItem<ParagraphElement>>, hyph_indices: &mut Vec<[usize; 2]>) -> Vec<ParagraphItem<ParagraphElement>> {
+        #[cfg(feature = "layout-profiling")]
+        let _span = tracing::trace_span!("hyphenation").entered();
         let mut hyph_items = Vec::with_capacity(items.len());
 
         for itm in items {
@@ -2110,6 +2116,8 @@ impl Engine {
     }
 
     fn cleanup_paragraph(&mut self, items: Vec<ParagraphItem<ParagraphElement>>, hyph_indices: &[[usize; 2]], glue_drifts: &mut Vec<f32>, bps: &mut Vec<Breakpoint>) -> Vec<ParagraphItem<ParagraphElement>> {
+        #[cfg(feature = "layout-profiling")]
+        let _span = tracing::trace_span!("hyphenation_cleanup").entered();
         let mut merged_items = Vec::with_capacity(items.len());
         let mut j = 0;
         let mut k = 0;

@@ -9,8 +9,16 @@ crate-type = ["rlib"]
 
 [features]
 page-profiling = []
+layout-profiling = ["dep:tracing"]
+uncached-shaping = []
+
+[[example]]
+name = "epub-layout-profile"
+path = "examples/epub-layout-profile.rs"
+required-features = ["layout-profiling"]
 
 [dependencies]
+tracing = { version = "0.1.44", optional = true, default-features = false, features = ["std"] }
 bitflags = "2.10.0"
 downcast-rs = "2.0.2"
 lazy_static = "1.5.0"

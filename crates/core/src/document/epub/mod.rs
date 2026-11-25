@@ -400,6 +400,8 @@ impl EpubDocument {
     }
 
     fn build_display_list(&mut self, index: usize, start_offset: usize) -> Vec<Page> {
+        #[cfg(feature = "layout-profiling")]
+        let _span = tracing::trace_span!("epub_spine_layout").entered();
         #[cfg(feature = "page-profiling")]
         let _profile = crate::tap_profile::stage("EPUB spine layout");
         let mut text = String::new();
@@ -524,7 +526,11 @@ impl EpubDocument {
 
             #[cfg(feature = "page-profiling")]
             let _profile = crate::tap_profile::stage("EPUB page layout engine");
-            self.engine.build_display_list(body, &style, &loop_context, &stylesheet, &root_data, &mut self.archive, &mut draw_state, &mut display_list);
+            {
+                #[cfg(feature = "layout-profiling")]
+                let _span = tracing::trace_span!("html_engine_layout").entered();
+                self.engine.build_display_list(body, &style, &loop_context, &stylesheet, &root_data, &mut self.archive, &mut draw_state, &mut display_list);
+            }
 
             display_list.retain(|page| !page.is_empty());
 

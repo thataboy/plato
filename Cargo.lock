@@ -1127,6 +1127,7 @@ dependencies = [
  "thiserror",
  "titlecase",
  "toml",
+ "tracing",
  "unicode-normalization",
  "walkdir",
  "xi-unicode",

@@ -1149,6 +1149,7 @@ pub struct Font {
     space_codepoint: u32,
     // Repeated words and punctuation dominate EPUB shaping calls. Keep this
     // per face and size; long strings and custom OpenType features bypass it.
+    #[cfg(not(feature = "uncached-shaping"))]
     plan_cache: FxHashMap<String, RenderPlan>,
 }
 
@@ -1179,6 +1180,7 @@ impl FontOpener {
             let space_codepoint = FT_Get_Char_Index(face, ' ' as libc::c_ulong);
             Ok(Font { lib: self.0.clone(), face, font,
                       size: 0, dpi: 0, ellipsis, x_heights, space_codepoint,
+                      #[cfg(not(feature = "uncached-shaping"))]
                       plan_cache: FxHashMap::default() })
         }
     }
@@ -1196,6 +1198,7 @@ impl FontOpener {
             let space_codepoint = FT_Get_Char_Index(face, ' ' as libc::c_ulong);
             Ok(Font { lib: self.0.clone(), face, font,
                       size: 0, dpi: 0, ellipsis, x_heights, space_codepoint,
+                      #[cfg(not(feature = "uncached-shaping"))]
                       plan_cache: FxHashMap::default() })
         }
     }
@@ -1229,6 +1232,7 @@ impl Font {
 
         self.size = size;
         self.dpi = dpi;
+        #[cfg(not(feature = "uncached-shaping"))]
         self.plan_cache.clear();
 
         unsafe {
@@ -1250,6 +1254,7 @@ impl Font {
     }
 
     pub fn set_variations(&mut self, specs: &[&str]) {
+        #[cfg(not(feature = "uncached-shaping"))]
         self.plan_cache.clear();
         unsafe {
             let mut varia = ptr::null_mut();
@@ -1347,6 +1352,7 @@ impl Font {
             FT_Done_MM_Var(self.lib.0, varia);
         }
 
+        #[cfg(not(feature = "uncached-shaping"))]
         if found { self.plan_cache.clear(); }
         found
     }
@@ -1405,11 +1411,17 @@ impl Font {
     }
 
     pub fn plan<S: AsRef<str>>(&mut self, text: S, max_width: Option<i32>, features: Option<&[String]>) -> RenderPlan {
+        #[cfg(feature = "layout-profiling")]
+        let _plan_span = tracing::trace_span!("font_plan").entered();
         let text = text.as_ref();
+        #[cfg(not(feature = "uncached-shaping"))]
         let cacheable = max_width.is_none() && features.is_none() && text.len() <= 48;
+        #[cfg(not(feature = "uncached-shaping"))]
         if cacheable {
             if let Some(plan) = self.plan_cache.get(text) { return plan.clone(); }
         }
+        #[cfg(feature = "layout-profiling")]
+        let _shape_span = tracing::trace_span!("font_shape").entered();
         unsafe {
             let buf = hb_buffer_create();
             hb_buffer_add_utf8(buf, text.as_ptr() as *const libc::c_char,
@@ -1475,6 +1487,7 @@ impl Font {
                 self.crop_right(&mut render_plan, mw);
             }
 
+            #[cfg(not(feature = "uncached-shaping"))]
             if cacheable {
                 // Bound the cache even for books with many distinct names or
                 // words. Clearing keeps lookup and memory behavior predictable.
@@ -1850,7 +1863,7 @@ impl Drop for Font {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "uncached-shaping")))]
 mod plan_cache_tests {
     use super::*;
 
