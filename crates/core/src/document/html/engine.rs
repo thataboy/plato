@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::convert::TryFrom;
 use anyhow::Error;
-use kl_hyphenate::{Standard, Hyphenator, Iter};
+use kl_hyphenate::{Language, Standard, Hyphenator};
+use kl_hyphenate::iter::Segments;
+use fxhash::FxHashMap;
 use paragraph_breaker::{Item as ParagraphItem, Breakpoint, INFINITE_PENALTY};
 use paragraph_breaker::{total_fit, standard_fit};
 use xi_unicode::LineBreakIterator;
@@ -37,6 +39,7 @@ use super::xml::XmlExt;
 const DEFAULT_DPI: u16 = 300;
 const DEFAULT_WIDTH: u32 = 1404;
 const DEFAULT_HEIGHT: u32 = 1872;
+const HYPHENATION_CACHE_LIMIT: usize = 4096;
 
 // Promote explicitly block-styled inline elements into the block layout path.
 // Anonymous wrappers retain mixed inline runs around those blocks.
@@ -73,6 +76,9 @@ pub struct Engine {
     pub dims: (u32, u32),
     // Device DPI.
     pub dpi: u16,
+    // Dictionary breaks depend on the word and language, not page geometry.
+    hyphenation_cache: FxHashMap<Language, FxHashMap<String, Vec<usize>>>,
+    hyphenation_cache_len: usize,
 }
 
 impl Engine {
@@ -91,6 +97,8 @@ impl Engine {
             line_height,
             dims: (DEFAULT_WIDTH, DEFAULT_HEIGHT),
             dpi: DEFAULT_DPI,
+            hyphenation_cache: FxHashMap::default(),
+            hyphenation_cache_len: 0,
         }
     }
 
@@ -2038,14 +2046,32 @@ impl Engine {
         }
     }
 
+    fn hyphenation_breaks(&mut self, dictionary: &Standard, word: &str) -> Vec<usize> {
+        // Very long, unusual words do not consume the bounded cache.
+        if word.len() > 64 { return dictionary.hyphenate(word).breaks; }
+        if let Some(breaks) = self.hyphenation_cache.get(&dictionary.language)
+            .and_then(|words| words.get(word)) {
+            return breaks.clone();
+        }
+        let breaks = dictionary.hyphenate(word).breaks;
+        if self.hyphenation_cache_len >= HYPHENATION_CACHE_LIMIT {
+            self.hyphenation_cache.clear();
+            self.hyphenation_cache_len = 0;
+        }
+        self.hyphenation_cache.entry(dictionary.language).or_default()
+            .insert(word.to_string(), breaks.clone());
+        self.hyphenation_cache_len += 1;
+        breaks
+    }
+
     fn hyphenate_paragraph(&mut self, style: &StyleData, dictionary: &Standard, items: Vec<ParagraphItem<ParagraphElement>>, hyph_indices: &mut Vec<[usize; 2]>) -> Vec<ParagraphItem<ParagraphElement>> {
         #[cfg(feature = "layout-profiling")]
         let _span = tracing::trace_span!("hyphenation").entered();
         let mut hyph_items = Vec::with_capacity(items.len());
 
-        for itm in items {
+        'items: for itm in items {
             match itm {
-                ParagraphItem::Box { data: ParagraphElement::Text(ref element), .. } => {
+                ParagraphItem::Box { width, data: ParagraphElement::Text(element) } => {
                     let text = &element.text;
                     let (hyphen_width, stretch) = {
                         let font = self.fonts.as_mut().unwrap()
@@ -2059,7 +2085,7 @@ impl Engine {
                     if index_before > 0 {
                         let subelem = self.box_from_chunk(&text[0..index_before],
                                                           0,
-                                                          element);
+                                                          &element);
                         hyph_items.push(subelem);
                     }
 
@@ -2070,11 +2096,19 @@ impl Engine {
                         let mut index = 0;
                         let chunk = &text[index_before..index_after];
                         let len_before = hyph_items.len();
+                        let breaks = self.hyphenation_breaks(dictionary, chunk);
 
-                        for segment in dictionary.hyphenate(chunk).iter().segments() {
+                        if index_before == 0 && index_after == text.len() && breaks.is_empty() {
+                            // The original plan already has exactly the glyphs and spacing
+                            // that box_from_chunk would reconstruct for this whole word.
+                            hyph_items.push(ParagraphItem::Box { width, data: ParagraphElement::Text(element) });
+                            continue 'items;
+                        }
+
+                        for segment in Segments::new(chunk, breaks.into_iter()) {
                             let subelem = self.box_from_chunk(segment,
                                                               index_before + index,
-                                                              element);
+                                                              &element);
                             hyph_items.push(subelem);
                             index += segment.len();
                             if index < chunk.len() {
