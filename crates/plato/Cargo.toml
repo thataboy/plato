@@ -10,6 +10,9 @@ path = "src/main.rs"
 
 [features]
 page-profiling = ["plato-core/page-profiling"]
+layout-profiling = ["plato-core/layout-profiling", "dep:tracing"]
+uncached-shaping = ["plato-core/uncached-shaping"]
 
 [dependencies]
 plato-core = { path = "../core" }
+tracing = { version = "0.1.44", optional = true, default-features = false, features = ["std"] }

@@ -1092,6 +1092,7 @@ name = "plato"
 version = "0.9.45"
 dependencies = [
  "plato-core",
+ "tracing",
 ]
 
 [[package]]

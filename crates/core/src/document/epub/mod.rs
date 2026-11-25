@@ -401,7 +401,7 @@ impl EpubDocument {
 
     fn build_display_list(&mut self, index: usize, start_offset: usize) -> Vec<Page> {
         #[cfg(feature = "layout-profiling")]
-        let _span = tracing::trace_span!("epub_spine_layout").entered();
+        let _span = tracing::trace_span!("epub_spine_layout", path = self.spine[index].path.as_str()).entered();
         #[cfg(feature = "page-profiling")]
         let _profile = crate::tap_profile::stage("EPUB spine layout");
         let mut text = String::new();
