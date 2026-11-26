@@ -13,6 +13,7 @@ use std::path::Path;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 use fxhash::FxHashMap;
+use serde::{Serialize, Deserialize};
 use bitflags::bitflags;
 use lazy_static::lazy_static;
 use anyhow::{Error, format_err};
@@ -1737,7 +1738,7 @@ impl Font {
     }
 }
 
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, Serialize, Deserialize)]
 struct GlyphPlan {
     codepoint: u32,
     cluster: usize,
@@ -1745,7 +1746,7 @@ struct GlyphPlan {
     advance: Point,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RenderPlan {
     pub width: i32,
     scripts: FxHashMap<usize, HbScript>,

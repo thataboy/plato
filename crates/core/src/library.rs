@@ -13,6 +13,7 @@ use crate::metadata::{Info, ReaderInfo, FileInfo, BookQuery, SimpleStatus, SortM
 use crate::metadata::{sort, sorter, extract_metadata_from_document};
 use crate::settings::{LibraryMode, ImportSettings};
 use crate::document::file_kind;
+use crate::document::epub::cache::book_cache_dir;
 use crate::helpers::{Fingerprint, Fp, save_json, load_json, IsHidden};
 
 pub const METADATA_FILENAME: &str = ".metadata.json";
@@ -419,6 +420,7 @@ impl Library {
         let mut dest = src.clone();
         dest.set_file_name(file_name);
         fs::rename(&src, &dest)?;
+        self.remove_layout_cache(&src);
 
         if self.mode == LibraryMode::Database {
             let new_path = dest.strip_prefix(&self.home)?;
@@ -443,6 +445,7 @@ impl Library {
         if full_path.exists() {
             fs::remove_file(&full_path)?;
         }
+        self.remove_layout_cache(&full_path);
 
         if let Some(parent) = full_path.parent() {
             if parent != self.home {
@@ -579,6 +582,7 @@ impl Library {
         }
 
         fs::rename(&src, &dest)?;
+        self.remove_layout_cache(&src);
 
         let rsp_src = self.reading_state_path(fp);
         if rsp_src.exists() {
@@ -860,6 +864,15 @@ impl Library {
         self.home
             .join(READING_STATES_DIRNAME)
             .join(format!("{}.json", fp))
+    }
+
+    fn remove_layout_cache(&self, book_path: &Path) {
+        let directory = book_cache_dir(&self.home, book_path);
+        if directory.exists() {
+            if let Err(error) = fs::remove_dir_all(&directory) {
+                eprintln!("Can't remove layout cache {}: {error}", directory.display());
+            }
+        }
     }
 
     fn thumbnail_preview_path(&self, fp: Fp) -> PathBuf {

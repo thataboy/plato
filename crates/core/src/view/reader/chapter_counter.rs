@@ -12,6 +12,7 @@ use crate::view::{Event, Hub, Id};
 #[derive(Clone, PartialEq)]
 pub(super) struct Layout {
     pub path: PathBuf,
+    pub cache_root: PathBuf,
     pub dims: (u32, u32),
     pub dpi: u16,
     pub font_size: f32,
@@ -31,6 +32,7 @@ pub(super) struct Layout {
 impl Layout {
     fn open(&self) -> Option<Box<dyn Document>> {
         let mut doc = open(&self.path)?;
+        doc.set_layout_cache_root(&self.cache_root);
         doc.layout(self.dims.0, self.dims.1, self.font_size, self.dpi);
         // Match Reader::new, including its default-margin behavior.
         if self.margin_applied {
@@ -75,7 +77,9 @@ impl Worker {
             document.as_mut().and_then(|doc| {
                 doc.resolve_location(Location::Exact(request.page))?;
                 if !current() { return None; }
-                doc.chapter_turns(request.page, &request.toc, request.extra_files)
+                let turns = doc.chapter_turns(request.page, &request.toc, request.extra_files);
+                if current() { doc.flush_layout_cache(); }
+                turns
             })
         })
     }
@@ -131,7 +135,7 @@ mod tests {
             generation,
             page: generation as usize,
             layout: Layout {
-                path: PathBuf::new(), dims: (600, 800), dpi: 150,
+                path: PathBuf::new(), cache_root: PathBuf::new(), dims: (600, 800), dpi: 150,
                 font_size: 12.0, font_family: DEFAULT_FONT_FAMILY.to_string(),
                 font_path: "fonts".to_string(), margin_width: 4, margin_applied: true,
                 progress_bar: true, line_height: 1.2, text_align: TextAlign::Justify,

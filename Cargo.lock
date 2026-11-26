@@ -1100,6 +1100,7 @@ name = "plato-core"
 version = "0.9.45"
 dependencies = [
  "anyhow",
+ "bincode",
  "bitflags 2.13.2",
  "byteorder",
  "chrono",
@@ -1133,6 +1134,7 @@ dependencies = [
  "walkdir",
  "xi-unicode",
  "zip",
+ "zstd",
 ]
 
 [[package]]

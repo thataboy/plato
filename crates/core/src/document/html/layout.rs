@@ -2,6 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::fmt::Debug;
 use fxhash::FxHashMap;
+use serde::{Serialize, Deserialize};
 use lazy_static::lazy_static;
 use kl_hyphenate::{Standard, Language, Load};
 use crate::color::Color;
@@ -320,7 +321,7 @@ pub struct PenaltyMaterial {
     pub flagged: bool,
 }
 
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub enum FontKind {
     Serif,
     SansSerif,
@@ -329,13 +330,13 @@ pub enum FontKind {
     Fantasy,
 }
 
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, Serialize, Deserialize)]
 pub enum FontStyle {
     Normal,
     Italic,
 }
 
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, Serialize, Deserialize)]
 pub enum FontWeight {
     Normal,
     Bold,
@@ -426,7 +427,7 @@ pub struct ImageElement {
     pub uri: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum DrawCommand {
     Text(TextCommand),
     ExtraText(TextCommand),
@@ -435,7 +436,7 @@ pub enum DrawCommand {
     Marker(usize),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackgroundCommand {
     pub offset: usize,
     pub position: Point,
@@ -443,7 +444,7 @@ pub struct BackgroundCommand {
     pub color: Color,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TextCommand {
     pub offset: usize,
     pub position: Point,
@@ -458,7 +459,7 @@ pub struct TextCommand {
     pub rect: Rectangle,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImageCommand {
     pub offset: usize,
     pub position: Point,

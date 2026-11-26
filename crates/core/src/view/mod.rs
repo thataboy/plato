@@ -366,6 +366,7 @@ pub enum Event {
     Open(Box<Info>),
     OpenHtml(String, Option<String>),
     Prefetch(Id, Id, usize, usize),
+    PersistLayout(Id, Id),
     LoadPixmap(Id, Id, usize),
     ComputeChapterTurns(Id, Id, usize),
     ChapterTurnsReady(Id, Id, usize, Option<usize>),

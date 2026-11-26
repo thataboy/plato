@@ -522,7 +522,7 @@ impl Vec2 {
 }
 
 // Based on https://golang.org/pkg/image/#Rectangle
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct Rectangle {
     pub min: Point,
     pub max: Point,

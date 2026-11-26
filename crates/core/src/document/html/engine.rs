@@ -59,9 +59,9 @@ pub struct Engine {
     // The fonts used for each CSS font family.
     fonts: Option<Fonts>,
     // The penalty for lines ending with a hyphen.
-    hyphen_penalty: i32,
+    pub(crate) hyphen_penalty: i32,
     // The stretching/shrinking allowed for word spaces.
-    stretch_tolerance: f32,
+    pub(crate) stretch_tolerance: f32,
     // Page margins in pixels.
     pub margin: Edge,
     // Font size in points.

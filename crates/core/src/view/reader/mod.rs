@@ -313,10 +313,16 @@ impl Reader {
         let settings_snapshot = context.settings.clone();
         let settings = &settings_snapshot;
         let path = context.library.home.join(&info.file.path);
+        #[cfg(feature = "prefetch-profiling")]
+        let open_started = Instant::now();
+        #[cfg(feature = "prefetch-profiling")]
+        tracing::info!(target: "plato_prefetch", stage = "open-start", reader = id,
+            book = %path.display());
         let font_size = info.reader.as_ref().and_then(|r| r.font_size)
                             .unwrap_or(settings.reader.font_size);
 
-        open(&path).and_then(|mut doc| {
+        let reader = open(&path).and_then(|mut doc| {
+            doc.set_layout_cache_root(&context.library.home);
             let (width, height) = context.display.dims;
 
             doc.layout(width, height, font_size, CURRENT_DEVICE.dpi);
@@ -496,7 +502,11 @@ impl Reader {
                 dirty_clock: RefCell::new(false),
                 font_size,
             })
-        })
+        });
+        #[cfg(feature = "prefetch-profiling")]
+        tracing::info!(target: "plato_prefetch", stage = "open-ready", reader = id,
+            success = reader.is_some(), open_ms = open_started.elapsed().as_secs_f64() * 1000.0);
+        reader
     }
 
     pub fn from_html(rect: Rectangle, html: &str, link_uri: Option<&str>, hub: &Hub, context: &mut Context) -> Reader {
@@ -693,6 +703,7 @@ impl Reader {
         let reader = self.info.reader.as_ref();
         let layout = chapter_counter::Layout {
             path: context.library.home.join(&self.info.file.path),
+            cache_root: context.library.home.clone(),
             dims: (self.rect.width(), self.rect.height()),
             dpi: CURRENT_DEVICE.dpi,
             font_size: reader.and_then(|r| r.font_size).unwrap_or(defaults.font_size),
@@ -1501,6 +1512,7 @@ impl Reader {
                 update_ms = update_started.elapsed().as_secs_f64() * 1000.0);
         }
         rq.add(RenderData::new(self.id, self.rect, update_mode));
+        hub.send(Event::PersistLayout(self.id, self.prefetch_generation)).ok();
         let first_location = self.chunks.first().map(|c| c.location).unwrap();
         let last_location = self.chunks.last().map(|c| c.location).unwrap();
 
@@ -4516,6 +4528,19 @@ impl View for Reader {
             },
             Event::Update(mode) => {
                 self.update(Some(mode), hub, rq, context);
+                true
+            },
+            Event::PersistLayout(reader, generation) => {
+                if reader == self.id && generation == self.prefetch_generation {
+                    if let Ok(mut doc) = self.doc.try_lock() {
+                        doc.flush_layout_cache();
+                    } else {
+                        let doc = self.doc.clone();
+                        thread::spawn(move || {
+                            doc.lock().unwrap().flush_layout_cache();
+                        });
+                    }
+                }
                 true
             },
             Event::Prefetch(reader, generation, first, last) => {
