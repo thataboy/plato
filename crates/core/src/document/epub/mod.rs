@@ -2,7 +2,7 @@ use std::io::Read;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use fxhash::FxHashMap;
 use zip::ZipArchive;
 use percent_encoding::percent_decode_str;
@@ -41,6 +41,7 @@ impl ResourceFetcher for ZipArchive<File> {
 }
 
 pub struct EpubDocument {
+    cancel_token: Option<Arc<AtomicBool>>,
     book_path: PathBuf,
     archive: ZipArchive<File>,
     info: XmlTree,
@@ -137,6 +138,7 @@ impl EpubDocument {
         }
 
         Ok(EpubDocument {
+            cancel_token: None,
             book_path,
             archive,
             info,
@@ -208,10 +210,17 @@ impl EpubDocument {
     }
 
     fn ensure_pages(&mut self, index: usize, start_offset: usize) {
+        if self.layout_cancelled() { return; }
         if self.cache.contains_key(&index) || self.load_cached_spine(index) { return; }
+        if self.layout_cancelled() { return; }
         #[cfg(feature = "prefetch-profiling")]
         let started = std::time::Instant::now();
         let pages = Arc::new(self.build_display_list(index, start_offset));
+        if self.layout_cancelled() {
+            self.chapter_anchors.remove(&index);
+            self.content_start_anchors.remove(&index);
+            return;
+        }
         #[cfg(feature = "prefetch-profiling")]
         tracing::info!(target: "plato_prefetch", stage = "layout-cache-built", index,
             pages = pages.len(), layout_ms = started.elapsed().as_secs_f64() * 1000.0);
@@ -227,6 +236,11 @@ impl EpubDocument {
             }
         }
         self.cache.insert(index, pages);
+    }
+
+    #[inline]
+    fn layout_cancelled(&self) -> bool {
+        self.cancel_token.as_ref().map_or(false, |token| token.load(Ordering::Relaxed))
     }
 
     fn offset(&self, index: usize) -> usize {
@@ -630,6 +644,7 @@ impl EpubDocument {
     }
 
     fn chapter_turns_impl(&mut self, offset: usize, toc: &[TocEntry], max_extra_files: usize, perform_layout: bool) -> Option<usize> {
+        if self.layout_cancelled() { return None; }
         let (current_chunk, _) = self.vertebra_coordinates(offset)?;
         let pages = self.cache.get(&current_chunk)?;
         let current = cached_page_index(pages, offset)?;
@@ -700,7 +715,9 @@ impl EpubDocument {
         if !missing.is_empty() {
             self.engine.load_fonts();
             for index in missing {
+                if self.layout_cancelled() { return None; }
                 self.ensure_pages(index, self.offset(index));
+                if self.layout_cancelled() { return None; }
             }
         }
         if boundary_needs_layout {
@@ -884,6 +901,10 @@ impl EpubDocument {
 }
 
 impl Document for EpubDocument {
+    fn set_layout_cancel_token(&mut self, token: Option<Arc<AtomicBool>>) {
+        self.engine.set_cancel_token(token.clone());
+        self.cancel_token = token;
+    }
     fn preview_pixmap(&mut self, width: f32, height: f32, samples: usize) -> Option<Pixmap> {
         let opener = PdfOpener::new()?;
         self.cover_image()
@@ -1421,6 +1442,7 @@ impl Document for EpubDocument {
 #[cfg(test)]
 mod persistent_cache_tests {
     use super::*;
+    use crate::helpers::Fingerprint;
     use crate::library::Library;
     use crate::settings::LibraryMode;
     use std::io::Write;
@@ -1448,7 +1470,10 @@ mod persistent_cache_tests {
         let location = first.resolve_location(Location::Exact(0)).unwrap();
         let original = first.pixmap(Location::Exact(location), 1.0, 1).unwrap().0.data;
         first.flush_layout_cache();
-        let directory = cache::book_cache_dir(&root, &book);
+        let directory = first.disk_cache.as_ref().unwrap().directory.clone();
+        let epoch = UNIX_EPOCH + Duration::from_secs(315_532_800);
+        let fingerprint = book.metadata().unwrap().fingerprint(epoch).unwrap();
+        assert_eq!(directory.file_name().unwrap().to_str().unwrap(), fingerprint.to_string());
         let mut cached_file = None;
         for _ in 0..200 {
             cached_file = fs::read_dir(&directory).ok().and_then(|entries| entries
@@ -1460,9 +1485,20 @@ mod persistent_cache_tests {
         let cached_file = cached_file.unwrap();
         drop(first);
 
+        // Simulate a cache written by the previous path-hash scheme.
+        for entry in fs::read_dir(&directory).unwrap().filter_map(Result::ok) {
+            if entry.file_name().to_string_lossy().starts_with(".path-") {
+                fs::remove_file(entry.path()).unwrap();
+            }
+        }
+        let legacy = cache::legacy_book_cache_dir(&root, &book);
+        fs::rename(&directory, &legacy).unwrap();
+
         let mut reopened = EpubDocument::new(&book).unwrap();
         reopened.engine.load_test_fonts();
         reopened.set_layout_cache_root(&root);
+        assert!(directory.exists());
+        assert!(!legacy.exists());
         reopened.layout(600, 800, 11.0, 300);
         assert_eq!(reopened.pending_layout_bytes(Location::Exact(0), &[], 0), 0);
         assert!(reopened.cache.contains_key(&0));
@@ -1507,6 +1543,7 @@ mod persistent_cache_tests {
         library.remove("book.epub").unwrap();
         assert!(!book.exists());
         assert!(!directory.exists());
+        assert_eq!(fs::read_dir(root.join(".layout-cache")).unwrap().count(), 0);
         fs::remove_dir_all(root).unwrap();
     }
 }
@@ -1514,6 +1551,23 @@ mod persistent_cache_tests {
 #[cfg(test)]
 mod chapter_turn_tests {
     use super::*;
+
+    #[test]
+    fn cancelled_layout_does_not_cache_partial_pages() {
+        let mut doc = source_document("<html><body><p>Some text.</p></body></html>");
+        doc.cache.clear();
+        doc.chapter_anchors.clear();
+        doc.content_start_anchors.clear();
+        let cancel = Arc::new(AtomicBool::new(true));
+        doc.set_layout_cancel_token(Some(cancel.clone()));
+        assert_eq!(doc.resolve_location(Location::Exact(0)), None);
+        assert!(doc.cache.is_empty());
+        assert!(doc.pending_writes.is_empty());
+
+        cancel.store(false, Ordering::Relaxed);
+        assert!(doc.resolve_location(Location::Exact(0)).is_some());
+        assert!(doc.cache.contains_key(&0));
+    }
 
     fn document() -> EpubDocument {
         let mut doc = EpubDocument::new(concat!(env!("CARGO_MANIFEST_DIR"),

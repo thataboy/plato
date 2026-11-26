@@ -1,6 +1,6 @@
 //! Chapter counts run on an independent document, never the reader's mutex.
 use std::path::PathBuf;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 
@@ -60,21 +60,29 @@ pub(super) struct Request {
 }
 
 pub(super) struct Worker {
-    sender: mpsc::Sender<Request>,
+    sender: mpsc::Sender<Job>,
     latest: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
+    active_cancel: Mutex<Option<Arc<AtomicBool>>>,
+}
+
+struct Job {
+    request: Request,
+    cancel: Arc<AtomicBool>,
 }
 
 impl Worker {
     pub fn new(reader: Id, hub: Hub) -> Self {
         let mut layout = None;
         let mut document = None;
-        Self::spawn(reader, hub, move |request, current| {
+        Self::spawn(reader, hub, move |request, current, cancel| {
             if layout.as_ref() != Some(&request.layout) {
                 document = request.layout.open();
                 layout = Some(request.layout.clone());
             }
             document.as_mut().and_then(|doc| {
+                doc.set_layout_cancel_token(Some(cancel.clone()));
+                if !current() { return None; }
                 doc.resolve_location(Location::Exact(request.page))?;
                 if !current() { return None; }
                 let turns = doc.chapter_turns(request.page, &request.toc, request.extra_files);
@@ -85,41 +93,58 @@ impl Worker {
     }
 
     fn spawn<F>(reader: Id, hub: Hub, mut count: F) -> Self
-    where F: FnMut(&Request, &dyn Fn() -> bool) -> Option<usize> + Send + 'static {
-        let (sender, receiver) = mpsc::channel::<Request>();
+    where F: FnMut(&Request, &dyn Fn() -> bool, &Arc<AtomicBool>) -> Option<usize> + Send + 'static {
+        let (sender, receiver) = mpsc::channel::<Job>();
         let latest = Arc::new(AtomicU64::new(0));
         let running = Arc::new(AtomicBool::new(true));
         let worker_latest = latest.clone();
         let worker_running = running.clone();
         thread::spawn(move || {
-            while let Ok(mut request) = receiver.recv() {
+            // On Kobo, keep foreground navigation responsive even during an
+            // uninterruptible parser or paragraph-breaker call.
+            #[cfg(target_os = "linux")]
+            unsafe { libc::nice(10); }
+            while let Ok(mut job) = receiver.recv() {
                 // Rapid page turns/reflows only need the newest queued request.
-                for newer in receiver.try_iter() { request = newer; }
+                for newer in receiver.try_iter() { job = newer; }
+                let request = &job.request;
                 let current = || worker_running.load(Ordering::Relaxed)
-                    && worker_latest.load(Ordering::Relaxed) == request.generation;
+                    && worker_latest.load(Ordering::Relaxed) == request.generation
+                    && !job.cancel.load(Ordering::Relaxed);
                 if !worker_running.load(Ordering::Relaxed) { break; }
                 if !current() { continue; }
-                let turns = count(&request, &current);
+                let turns = count(request, &current, &job.cancel);
                 if current() {
                     hub.send(Event::ChapterTurnsReady(reader, request.generation, request.page, turns)).ok();
                 }
             }
         });
-        Self { sender, latest, running }
+        Self { sender, latest, running, active_cancel: Mutex::new(None) }
     }
 
     pub fn request(&self, request: Request) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut active = self.active_cancel.lock().unwrap();
+        if let Some(previous) = active.replace(cancel.clone()) {
+            previous.store(true, Ordering::Relaxed);
+        }
         self.latest.store(request.generation, Ordering::Relaxed);
-        self.sender.send(request).ok();
+        self.sender.send(Job { request, cancel }).ok();
     }
 
     pub fn invalidate(&self) {
+        if let Some(cancel) = self.active_cancel.lock().unwrap().take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
         self.latest.store(0, Ordering::Relaxed);
     }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        if let Some(cancel) = self.active_cancel.lock().unwrap().take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
         self.running.store(false, Ordering::Relaxed);
         // Dropping the sender wakes an idle worker. Never join on the UI thread.
     }
@@ -151,16 +176,22 @@ mod tests {
         let (hub, results) = mpsc::channel();
         let (entered_tx, entered) = mpsc::channel();
         let (release, wait) = mpsc::channel();
-        let worker = Worker::spawn(42, hub, move |request, _| {
+        let (cancel_tx, cancelled) = mpsc::channel();
+        let worker = Worker::spawn(42, hub, move |request, _, cancel| {
             entered_tx.send(request.generation).unwrap();
-            if request.generation == 1 { wait.recv().unwrap(); }
+            if request.generation == 1 {
+                cancel_tx.send(cancel.clone()).unwrap();
+                wait.recv().unwrap();
+            }
             Some(request.page + 10)
         });
         worker.request(request(1));
         assert_eq!(entered.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+        let first_cancel = cancelled.recv_timeout(Duration::from_secs(2)).unwrap();
         // These return even though the first count is still blocked.
         worker.request(request(2));
         worker.request(request(3));
+        assert!(first_cancel.load(Ordering::Relaxed));
         release.send(()).unwrap();
         assert_eq!(entered.recv_timeout(Duration::from_secs(2)).unwrap(), 3);
         assert!(matches!(results.recv_timeout(Duration::from_secs(2)).unwrap(),
@@ -173,7 +204,7 @@ mod tests {
         let (hub, results) = mpsc::channel();
         let (entered_tx, entered) = mpsc::channel();
         let (release, wait) = mpsc::channel();
-        let worker = Worker::spawn(42, hub, move |_, current| {
+        let worker = Worker::spawn(42, hub, move |_, current, _| {
             entered_tx.send(()).unwrap();
             wait.recv().unwrap();
             assert!(!current());
@@ -192,7 +223,7 @@ mod tests {
         let (hub, results) = mpsc::channel();
         let (entered_tx, entered) = mpsc::channel();
         let (release, wait) = mpsc::channel();
-        let worker = Worker::spawn(42, hub, move |_, current| {
+        let worker = Worker::spawn(42, hub, move |_, current, _| {
             entered_tx.send(()).unwrap();
             wait.recv().unwrap();
             assert!(!current());

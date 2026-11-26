@@ -142,7 +142,7 @@ pub struct Reader {
     time_format: String,
     dirty_clock: RefCell<bool>,
     font_size: f32,
-    chapter_page_count_extra_files: usize,
+    chapter_endpoint_lookahead_files: usize,
     loading_indicator_shown: Cell<bool>,
     chapter_count_layout: Option<chapter_counter::Layout>,
     chapter_counts: BTreeMap<usize, Option<usize>>,
@@ -498,7 +498,7 @@ impl Reader {
                 margin_applied: margin_width != DEFAULT_MARGIN_WIDTH,
                 chapter: RefCell::new(Chapter::default()),
                 time_format: context.settings.time_format.clone(),
-                chapter_page_count_extra_files: context.settings.reader.chapter_page_count_extra_files,
+                chapter_endpoint_lookahead_files: context.settings.reader.chapter_endpoint_lookahead_files,
                 dirty_clock: RefCell::new(false),
                 font_size,
             })
@@ -592,7 +592,7 @@ impl Reader {
             margin_applied: true,
             chapter: RefCell::new(Chapter::default()),
             time_format: context.settings.time_format.clone(),
-            chapter_page_count_extra_files: context.settings.reader.chapter_page_count_extra_files,
+            chapter_endpoint_lookahead_files: context.settings.reader.chapter_endpoint_lookahead_files,
             dirty_clock: RefCell::new(false),
             font_size,
         }
@@ -738,9 +738,9 @@ impl Reader {
             let chapter = self.chapter();
             let mut doc = self.doc.lock().unwrap();
             let turns = chapter.toc.as_ref().and_then(|toc| doc.chapter_turns(self.current_page, toc, 0));
-            let pending = if turns.is_none() && self.chapter_page_count_extra_files > 0 {
+            let pending = if turns.is_none() && self.chapter_endpoint_lookahead_files > 0 {
                 chapter.toc.as_ref().map_or(0, |toc| {
-                    doc.pending_layout_bytes(Location::Exact(self.current_page), toc, self.chapter_page_count_extra_files)
+                    doc.pending_layout_bytes(Location::Exact(self.current_page), toc, self.chapter_endpoint_lookahead_files)
                 })
             } else { 0 };
             (turns, pending)
@@ -807,6 +807,9 @@ impl Reader {
     }
 
     fn go_to_page(&mut self, location: usize, record: bool, hub: &Hub, rq: &mut RenderQueue, context: &mut Context) {
+        if location != self.current_page {
+            if let Some(worker) = &self.chapter_count_worker { worker.invalidate(); }
+        }
         self.show_loading_for(Location::Exact(location), rq, context);
         let loc = {
             let mut doc = self.doc.lock().unwrap();
@@ -845,7 +848,11 @@ impl Reader {
             self.toc().or_else(|| doc.toc()).and_then(|toc|
                 doc.chapter_relative(current_page, dir, &toc).map(|entry| entry.location.clone()))
         };
-        if let Some(target) = target { self.show_loading_for(target, rq, context); }
+        if let Some(target) = target {
+            // Stop obsolete lookahead before resolving the chapter target.
+            if let Some(worker) = &self.chapter_count_worker { worker.invalidate(); }
+            self.show_loading_for(target, rq, context);
+        }
         let loc = {
             let mut doc = self.doc.lock().unwrap();
             if let Some(toc) = self.toc()
@@ -4598,7 +4605,7 @@ impl View for Reader {
                             });
                             worker.request(chapter_counter::Request {
                                 generation, page, layout, toc,
-                                extra_files: self.chapter_page_count_extra_files,
+                                extra_files: self.chapter_endpoint_lookahead_files,
                             });
                         }
                     }

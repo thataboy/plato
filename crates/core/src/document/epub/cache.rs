@@ -4,12 +4,14 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, mpsc::{self, SyncSender}};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bincode::Options;
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 use crate::document::html::engine::Page;
 use crate::metadata::TextAlign;
+use crate::helpers::{Fingerprint, Fp};
+use crate::library::FAT32_EPOCH_FILENAME;
 
 use super::AnchorOffsets;
 
@@ -115,11 +117,39 @@ impl LayoutKey {
     }
 }
 
-pub fn book_cache_dir(library_home: &Path, book_path: &Path) -> PathBuf {
-    // Hash only the path for a bounded file name; the full path and source
-    // metadata are still checked in every cache entry.
+pub fn book_cache_dir(library_home: &Path, fingerprint: Fp) -> PathBuf {
+    library_home.join(".layout-cache").join(fingerprint.to_string())
+}
+
+pub(super) fn legacy_book_cache_dir(library_home: &Path, book_path: &Path) -> PathBuf {
     let hash = hash_bytes(book_path.as_os_str().as_bytes());
     library_home.join(".layout-cache").join(format!("{hash:016x}"))
+}
+
+fn path_marker(book_path: &Path) -> String {
+    format!(".path-{:016x}", hash_bytes(book_path.as_os_str().as_bytes()))
+}
+
+/// Remove every cached version of a book, even if its metadata fingerprint changed.
+pub fn remove_book_cache(library_home: &Path, book_path: &Path) -> io::Result<()> {
+    let root = library_home.join(".layout-cache");
+    let legacy = legacy_book_cache_dir(library_home, book_path);
+    let marker = path_marker(book_path);
+    let path_bytes = book_path.as_os_str().as_bytes();
+    if legacy.exists() { fs::remove_dir_all(legacy)?; }
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() &&
+            fs::read(entry.path().join(&marker)).ok().as_deref() == Some(path_bytes) {
+            fs::remove_dir_all(entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 fn hash_bytes(bytes: &[u8]) -> u64 {
@@ -205,8 +235,23 @@ struct SpineOwned {
 
 impl DiskCache {
     pub(super) fn new(library_home: &Path, book_path: &Path) -> io::Result<Self> {
+        // Library::new creates this file at the FAT32 epoch; match its
+        // fingerprint even when a test opens an EPUB before the library.
+        let epoch = library_home.join(FAT32_EPOCH_FILENAME).metadata()
+            .and_then(|metadata| metadata.modified())
+            .unwrap_or(UNIX_EPOCH + Duration::from_secs(315_532_800));
+        let fingerprint = book_path.metadata()?.fingerprint(epoch)?;
+        let directory = book_cache_dir(library_home, fingerprint);
+        let legacy = legacy_book_cache_dir(library_home, book_path);
+        if legacy.exists() {
+            if directory.exists() { fs::remove_dir_all(&legacy).ok(); }
+            else { fs::rename(&legacy, &directory).ok(); }
+        }
+        if directory.exists() {
+            fs::write(directory.join(path_marker(book_path)), book_path.as_os_str().as_bytes())?;
+        }
         Ok(Self {
-            directory: book_cache_dir(library_home, book_path),
+            directory,
             book_path: book_path.to_path_buf(),
             book_stamp: FileStamp::read(book_path)?,
         })
@@ -250,6 +295,7 @@ impl DiskCache {
             return Err(io::Error::other("book changed while open"));
         }
         fs::create_dir_all(&self.directory)?;
+        fs::write(self.directory.join(path_marker(&self.book_path)), self.book_path.as_os_str().as_bytes())?;
         let path = self.entry_path(key, index);
         let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let temp = self.directory.join(format!("{index}.{}.{}.tmp", std::process::id(), sequence));

@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::convert::TryFrom;
 use anyhow::Error;
 use kl_hyphenate::{Language, Standard, Hyphenator};
@@ -56,6 +57,7 @@ pub trait ResourceFetcher {
 
 // TODO: Add min_font_size.
 pub struct Engine {
+    cancel_token: Option<Arc<AtomicBool>>,
     // The fonts used for each CSS font family.
     fonts: Option<Fonts>,
     // The penalty for lines ending with a hyphen.
@@ -82,11 +84,21 @@ pub struct Engine {
 }
 
 impl Engine {
+    pub fn set_cancel_token(&mut self, token: Option<Arc<AtomicBool>>) {
+        self.cancel_token = token;
+    }
+
+    #[inline]
+    fn cancelled(&self) -> bool {
+        self.cancel_token.as_ref().map_or(false, |token| token.load(Ordering::Relaxed))
+    }
+
     pub fn new() -> Engine {
         let margin = Edge::uniform(mm_to_px(DEFAULT_MARGIN_WIDTH as f32, DEFAULT_DPI).round() as i32);
         let line_height = DEFAULT_LINE_HEIGHT;
 
         Engine {
+            cancel_token: None,
             fonts: None,
             hyphen_penalty: HYPHEN_PENALTY,
             stretch_tolerance: STRETCH_TOLERANCE,
@@ -172,6 +184,9 @@ impl Engine {
     }
 
     pub fn build_display_list(&mut self, node: NodeRef, parent_style: &StyleData, loop_context: &LoopContext, stylesheet: &StyleSheet, root_data: &RootData, resource_fetcher: &mut dyn ResourceFetcher, draw_state: &mut DrawState, display_list: &mut Vec<Page>) -> ChildArtifact {
+        if self.cancelled() {
+            return ChildArtifact { cell_style: None, sibling_style: loop_context.sibling_style.clone(), rects: Vec::new() };
+        }
         // TODO: text-transform, tab-size, text-decoration.
         let mut style = StyleData::default();
         let mut rects: Vec<Option<Rectangle>> = vec![None];
@@ -885,6 +900,7 @@ impl Engine {
     }
 
     fn gather_inline_material_inner(&self, node: NodeRef, stylesheet: &StyleSheet, parent_style: &StyleData, spine_dir: &PathBuf, markers: &mut Vec<usize>, inlines: &mut Vec<InlineMaterial>, float_contents: bool) {
+        if self.cancelled() { return; }
         match node.data() {
             NodeData::Element(ElementData { offset, name, attributes, .. }) => {
                 let mut style = StyleData::default();
@@ -1121,6 +1137,7 @@ impl Engine {
         }
 
         for (index, mater) in inlines.iter().enumerate() {
+            if self.cancelled() { break; }
             match mater {
                 InlineMaterial::Float(material) => {
                     floats.push(self.layout_float(material, line_width, resource_fetcher));
@@ -1479,10 +1496,12 @@ impl Engine {
     }
 
     fn place_paragraphs(&mut self, inlines: &[InlineMaterial], style: &StyleData, root_data: &RootData, markers: &[usize], resource_fetcher: &mut dyn ResourceFetcher, draw_state: &mut DrawState, rects: &mut Vec<Option<Rectangle>>, display_list: &mut Vec<Page>) {
+        if self.cancelled() { return; }
         #[cfg(feature = "layout-profiling")]
         let _span = tracing::trace_span!("place_paragraphs").entered();
         let line_width = style.end_x - style.start_x;
         let (mut items, floats) = self.make_paragraph_items(inlines, style, line_width, resource_fetcher);
+        if self.cancelled() { return; }
         if !floats.is_empty() && !items.iter().any(|item| matches!(item, ParagraphItem::Box { width, .. } if *width > 0)) {
             items.clear();
         }

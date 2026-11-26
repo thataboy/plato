@@ -90,6 +90,8 @@ pub struct Neighbors {
 }
 
 pub trait Document: Send+Sync {
+    /// Only background layout workers set this; ordinary reading stays uncancellable.
+    fn set_layout_cancel_token(&mut self, _token: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {}
     fn dims(&self, index: usize) -> Option<(f32, f32)>;
     fn pages_count(&self) -> usize;
 

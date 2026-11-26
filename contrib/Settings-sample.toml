@@ -114,7 +114,7 @@ max-trash-size = 33_554_432
 # Maximum additional uncached EPUB continuation/boundary files to paginate for chapter turns.
 # 0 uses existing pagination only. If the entire gap exceeds this budget, the
 # value stays blank and no files are laid out. Reflow makes layouts uncached again.
-chapter-page-count-extra-files = 1
+chapter-endpoint-lookahead-files = 3
 # How to react when a book is finished.
 # Possible values: "notify", "close".
 finished = "close"

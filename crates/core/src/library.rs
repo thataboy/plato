@@ -13,7 +13,7 @@ use crate::metadata::{Info, ReaderInfo, FileInfo, BookQuery, SimpleStatus, SortM
 use crate::metadata::{sort, sorter, extract_metadata_from_document};
 use crate::settings::{LibraryMode, ImportSettings};
 use crate::document::file_kind;
-use crate::document::epub::cache::book_cache_dir;
+use crate::document::epub::cache::remove_book_cache;
 use crate::helpers::{Fingerprint, Fp, save_json, load_json, IsHidden};
 
 pub const METADATA_FILENAME: &str = ".metadata.json";
@@ -867,11 +867,8 @@ impl Library {
     }
 
     fn remove_layout_cache(&self, book_path: &Path) {
-        let directory = book_cache_dir(&self.home, book_path);
-        if directory.exists() {
-            if let Err(error) = fs::remove_dir_all(&directory) {
-                eprintln!("Can't remove layout cache {}: {error}", directory.display());
-            }
+        if let Err(error) = remove_book_cache(&self.home, book_path) {
+            eprintln!("Can't remove layout cache for {}: {error}", book_path.display());
         }
     }
 
