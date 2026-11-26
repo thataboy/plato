@@ -2257,6 +2257,10 @@ impl Engine {
     }
 
     pub fn render_page(&mut self, page: &[DrawCommand], scale_factor: f32, samples: usize, resource_fetcher: &mut dyn ResourceFetcher) -> Option<Pixmap> {
+        #[cfg(feature = "prefetch-profiling")]
+        let started = std::time::Instant::now();
+        #[cfg(feature = "prefetch-profiling")]
+        let mut glyphs = crate::font::GlyphRenderStats::default();
         let width = (self.dims.0 as f32 * scale_factor) as u32;
         let height = (self.dims.1 as f32 * scale_factor) as u32;
         let mut fb = Pixmap::try_new(width, height, samples)?;
@@ -2274,7 +2278,14 @@ impl Engine {
                     let plan = plan.scale(scale_factor);
                     font.set_size(font_size, self.dpi);
                     let weight = self.font_weight * self.dpi as f32 / 300.0 * scale_factor;
-                    font.render_with_weight(&mut fb, *color, &plan, position, weight);
+                    let rendered = font.render_with_weight(&mut fb, *color, &plan, position, weight);
+                    #[cfg(feature = "prefetch-profiling")]
+                    {
+                        glyphs.cached += rendered.cached;
+                        glyphs.rasterized += rendered.rasterized;
+                    }
+                    #[cfg(not(feature = "prefetch-profiling"))]
+                    let _ = rendered;
                 },
                 DrawCommand::Background(BackgroundCommand { position, rect, color, .. }) => {
                     let min = Point::from(scale_factor * Vec2::from(*position));
@@ -2297,6 +2308,12 @@ impl Engine {
             }
         }
 
+        #[cfg(feature = "prefetch-profiling")]
+        tracing::info!(target: "plato_prefetch", stage = "raster-page",
+            render_ms = started.elapsed().as_secs_f64() * 1000.0,
+            glyph_cache = cfg!(not(feature = "uncached-glyphs")),
+            glyph_hits = glyphs.cached, glyph_rasters = glyphs.rasterized,
+            commands = page.len(), offset = page.first().map(DrawCommand::offset).unwrap_or(0));
         Some(fb)
     }
 }

@@ -13,6 +13,7 @@ layout-profiling = ["dep:tracing"]
 prefetch-profiling = ["dep:tracing"]
 legacy-prefetch = ["prefetch-profiling"]
 uncached-shaping = []
+uncached-glyphs = []
 
 [[example]]
 name = "epub-layout-profile"

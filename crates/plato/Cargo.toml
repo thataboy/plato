@@ -14,6 +14,7 @@ layout-profiling = ["plato-core/layout-profiling", "dep:tracing"]
 prefetch-profiling = ["plato-core/prefetch-profiling", "dep:tracing"]
 legacy-prefetch = ["plato-core/legacy-prefetch", "prefetch-profiling"]
 uncached-shaping = ["plato-core/uncached-shaping"]
+uncached-glyphs = ["plato-core/uncached-glyphs"]
 
 [dependencies]
 plato-core = { path = "../core" }
