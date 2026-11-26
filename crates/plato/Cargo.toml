@@ -11,6 +11,8 @@ path = "src/main.rs"
 [features]
 page-profiling = ["plato-core/page-profiling"]
 layout-profiling = ["plato-core/layout-profiling", "dep:tracing"]
+prefetch-profiling = ["plato-core/prefetch-profiling", "dep:tracing"]
+legacy-prefetch = ["plato-core/legacy-prefetch", "prefetch-profiling"]
 uncached-shaping = ["plato-core/uncached-shaping"]
 
 [dependencies]

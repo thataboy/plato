@@ -34,6 +34,8 @@ struct State {
 struct Collector {
     next: AtomicU64,
     state: Mutex<State>,
+    #[cfg(feature = "prefetch-profiling")]
+    started: Instant,
 }
 
 #[derive(Default)]
@@ -51,8 +53,32 @@ impl Visit for PathVisitor {
     }
 }
 
+#[cfg(feature = "prefetch-profiling")]
+#[derive(Default)]
+struct FieldsVisitor(Vec<String>);
+#[cfg(feature = "prefetch-profiling")]
+impl Visit for FieldsVisitor {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        self.0.push(format!("{}={value:?}", field.name()));
+    }
+    fn record_str(&mut self, field: &Field, value: &str) {
+        self.0.push(format!("{}={value:?}", field.name()));
+    }
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        self.0.push(format!("{}={value}", field.name()));
+    }
+    fn record_f64(&mut self, field: &Field, value: f64) {
+        self.0.push(format!("{}={value:.2}", field.name()));
+    }
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        self.0.push(format!("{}={value}", field.name()));
+    }
+}
+
 impl Subscriber for Collector {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        #[cfg(feature = "prefetch-profiling")]
+        if metadata.is_event() && metadata.target() == "plato_prefetch" { return true; }
         metadata.is_span()
             && matches!(
                 metadata.name(),
@@ -86,7 +112,17 @@ impl Subscriber for Collector {
     }
     fn record(&self, _: &span::Id, _: &Record<'_>) {}
     fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
-    fn event(&self, _: &Event<'_>) {}
+    fn event(&self, event: &Event<'_>) {
+        #[cfg(feature = "prefetch-profiling")]
+        if event.metadata().target() == "plato_prefetch" {
+            let mut fields = FieldsVisitor::default();
+            event.record(&mut fields);
+            eprintln!("PREFETCH_PROFILE t_ms={:.2} {}", self.started.elapsed().as_secs_f64() * 1000.0,
+                fields.0.join(" "));
+        }
+        #[cfg(not(feature = "prefetch-profiling"))]
+        let _ = event;
+    }
     fn enter(&self, id: &span::Id) {
         let mut state = self.state.lock().unwrap();
         if let Some(span) = state.spans.get_mut(&id.into_u64()) {
@@ -165,8 +201,11 @@ pub fn install() {
     tracing::subscriber::set_global_default(Collector {
         next: AtomicU64::new(1),
         state: Mutex::new(State::default()),
+        #[cfg(feature = "prefetch-profiling")]
+        started: Instant::now(),
     })
     .expect("install layout profiler");
+    #[cfg(feature = "layout-profiling")]
     eprintln!(
         "LAYOUT_PROFILE enabled variant={}",
         if cfg!(feature = "uncached-shaping") {
@@ -175,4 +214,7 @@ pub fn install() {
             "cached"
         }
     );
+    #[cfg(feature = "prefetch-profiling")]
+    eprintln!("PREFETCH_PROFILE enabled mode={}",
+        if cfg!(feature = "legacy-prefetch") { "legacy" } else { "deferred" });
 }

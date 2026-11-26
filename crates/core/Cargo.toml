@@ -10,6 +10,8 @@ crate-type = ["rlib"]
 [features]
 page-profiling = []
 layout-profiling = ["dep:tracing"]
+prefetch-profiling = ["dep:tracing"]
+legacy-prefetch = ["prefetch-profiling"]
 uncached-shaping = []
 
 [[example]]

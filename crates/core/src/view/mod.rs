@@ -309,6 +309,11 @@ pub fn process_render_queue(view: &dyn View, rq: &mut RenderQueue, context: &mut
                 });
             }
             let submitted = context.fb.update(&rect, mode);
+            #[cfg(feature = "prefetch-profiling")]
+            if submitted.is_ok() {
+                tracing::info!(target: "plato_prefetch", stage = "frame-submitted",
+                    mode = ?mode, rect = ?rect);
+            }
             #[cfg(feature = "page-profiling")]
             if submitted.is_ok() && crate::tap_profile::is_page_turn() {
                 crate::tap_profile::point(match mode {
@@ -360,7 +365,8 @@ pub enum Event {
     Key(KeyKind),
     Open(Box<Info>),
     OpenHtml(String, Option<String>),
-    LoadPixmap(usize),
+    Prefetch(Id, Id, usize, usize),
+    LoadPixmap(Id, Id, usize),
     ComputeChapterTurns(Id, Id, usize),
     ChapterTurnsReady(Id, Id, usize, Option<usize>),
     Update(UpdateMode),

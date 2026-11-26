@@ -18,6 +18,8 @@ use std::io::prelude::*;
 use std::fs::OpenOptions;
 use std::collections::{VecDeque, BTreeMap};
 use std::cell::{Cell, RefCell, Ref};
+#[cfg(feature = "prefetch-profiling")]
+use std::time::Instant;
 use std::mem::drop;
 use fxhash::{FxHashMap, FxHashSet};
 use chrono::Local;
@@ -147,6 +149,9 @@ pub struct Reader {
     chapter_count_generation: Id,
     chapter_count_page: Option<usize>,
     chapter_count_worker: Option<chapter_counter::Worker>,
+    prefetch_generation: Id,
+    #[cfg(feature = "prefetch-profiling")]
+    render_queued_at: Cell<Option<(Id, Instant)>>,
     ignore_document_css: bool,
     margin_applied: bool,
 }
@@ -480,6 +485,9 @@ impl Reader {
                 chapter_count_generation: 0,
                 chapter_count_page: None,
                 chapter_count_worker: None,
+                prefetch_generation: 0,
+                #[cfg(feature = "prefetch-profiling")]
+                render_queued_at: Cell::new(None),
                 ignore_document_css: settings.reader.ignore_document_css,
                 margin_applied: margin_width != DEFAULT_MARGIN_WIDTH,
                 chapter: RefCell::new(Chapter::default()),
@@ -567,6 +575,9 @@ impl Reader {
             chapter_count_generation: 0,
             chapter_count_page: None,
             chapter_count_worker: None,
+            prefetch_generation: 0,
+            #[cfg(feature = "prefetch-profiling")]
+            render_queued_at: Cell::new(None),
             ignore_document_css: false,
             margin_applied: true,
             chapter: RefCell::new(Chapter::default()),
@@ -586,7 +597,13 @@ impl Reader {
             return;
         }
 
+        #[cfg(feature = "prefetch-profiling")]
+        let lock_started = Instant::now();
         let mut doc = self.doc.lock().unwrap();
+        #[cfg(feature = "prefetch-profiling")]
+        tracing::info!(target: "plato_prefetch", stage = "foreground-lock", operation = "pixmap",
+            reader = self.id, generation = self.prefetch_generation, page = location,
+            wait_ms = lock_started.elapsed().as_secs_f64() * 1000.0);
         let cropping_margin = self.info.reader.as_ref()
                                   .and_then(|r| r.cropping_margins.as_ref()
                                                  .map(|c| c.margin(location)))
@@ -633,7 +650,13 @@ impl Reader {
                 ch.page = self.current_page;
                 #[cfg(feature = "page-profiling")]
                 let lock_profile = crate::tap_profile::stage("chapter document lock");
+                #[cfg(feature = "prefetch-profiling")]
+                let lock_started = Instant::now();
                 let mut doc = self.doc.lock().unwrap();
+                #[cfg(feature = "prefetch-profiling")]
+                tracing::info!(target: "plato_prefetch", stage = "foreground-lock", operation = "chapter",
+                    reader = self.id, generation = self.prefetch_generation, page = self.current_page,
+                    wait_ms = lock_started.elapsed().as_secs_f64() * 1000.0);
                 #[cfg(feature = "page-profiling")]
                 drop(lock_profile);
                 #[cfg(feature = "page-profiling")]
@@ -1236,11 +1259,17 @@ impl Reader {
         let current_page = self.current_page;
         if let Some(index) = locate::<BottomBar>(self) {
             let (title, remain) = self.chapter_info();
+            #[cfg(feature = "prefetch-profiling")]
+            let lock_started = Instant::now();
             let mut doc = self.doc.lock().unwrap();
+            #[cfg(feature = "prefetch-profiling")]
+            tracing::info!(target: "plato_prefetch", stage = "foreground-lock", operation = "bottom-bar",
+                reader = self.id, generation = self.prefetch_generation, page = current_page,
+                wait_ms = lock_started.elapsed().as_secs_f64() * 1000.0);
             let bottom_bar = self.children[index].as_mut().downcast_mut::<BottomBar>().unwrap();
             let neighbors = Neighbors {
-                previous_page: doc.resolve_location(Location::Previous(current_page)),
-                next_page: doc.resolve_location(Location::Next(current_page)),
+                has_previous_page: doc.has_neighbor(Location::Previous(current_page)),
+                has_next_page: doc.has_neighbor(Location::Next(current_page)),
             };
             bottom_bar.update_chapter_label(title, remain, rq);
             bottom_bar.update_page_label(current_page, self.pages_count, rq);
@@ -1374,6 +1403,9 @@ impl Reader {
     }
 
     fn update(&mut self, update_mode: Option<UpdateMode>, hub: &Hub, rq: &mut RenderQueue, context: &mut Context) {
+        self.prefetch_generation = ID_FEEDER.next();
+        #[cfg(feature = "prefetch-profiling")]
+        let update_started = Instant::now();
         self.show_loading_for(Location::Exact(self.current_page), rq, context);
         let update_mode = update_mode.unwrap_or_else(|| self.get_update_mode(false, context));
         if update_mode == UpdateMode::Full {
@@ -1461,6 +1493,13 @@ impl Reader {
             },
         }
 
+        #[cfg(feature = "prefetch-profiling")]
+        {
+            self.render_queued_at.set(Some((self.prefetch_generation, Instant::now())));
+            tracing::info!(target: "plato_prefetch", stage = "render-queued", reader = self.id,
+                generation = self.prefetch_generation, page = self.current_page,
+                update_ms = update_started.elapsed().as_secs_f64() * 1000.0);
+        }
         rq.add(RenderData::new(self.id, self.rect, update_mode));
         let first_location = self.chunks.first().map(|c| c.location).unwrap();
         let last_location = self.chunks.last().map(|c| c.location).unwrap();
@@ -1482,26 +1521,38 @@ impl Reader {
 
         if self.view_port.zoom_mode == ZoomMode::FitToPage ||
            self.view_port.zoom_mode == ZoomMode::FitToWidth {
-            let doc2 = self.doc.clone();
-            let hub2 = hub.clone();
-            thread::spawn(move || {
-                let mut doc = doc2.lock().unwrap();
-                #[cfg(feature = "page-profiling")]
-                let _profile = crate::tap_profile::stage("prefetch next location");
-                if let Some(next_location) = doc.resolve_location(Location::Next(last_location)) {
-                    hub2.send(Event::LoadPixmap(next_location)).ok();
-                }
-            });
-            let doc3 = self.doc.clone();
-            let hub3 = hub.clone();
-            thread::spawn(move || {
-                let mut doc = doc3.lock().unwrap();
-                #[cfg(feature = "page-profiling")]
-                let _profile = crate::tap_profile::stage("prefetch previous location");
-                if let Some(previous_location) = doc.resolve_location(Location::Previous(first_location)) {
-                    hub3.send(Event::LoadPixmap(previous_location)).ok();
-                }
-            });
+            #[cfg(not(feature = "legacy-prefetch"))]
+            {
+                // The event loop drains this only after submitting the visible
+                // page's render queue. Speculative work cannot win its mutex first.
+                hub.send(Event::Prefetch(self.id, self.prefetch_generation,
+                                         first_location, last_location)).ok();
+            }
+            #[cfg(feature = "legacy-prefetch")]
+            for (direction, source) in [(CycleDir::Next, last_location),
+                                        (CycleDir::Previous, first_location)] {
+                let doc = self.doc.clone();
+                let hub = hub.clone();
+                let reader = self.id;
+                let generation = self.prefetch_generation;
+                thread::spawn(move || {
+                    let started = Instant::now();
+                    let mut doc = doc.lock().unwrap();
+                    let lock_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    let resolving = Instant::now();
+                    let location = match direction {
+                        CycleDir::Next => doc.resolve_location(Location::Next(source)),
+                        CycleDir::Previous => doc.resolve_location(Location::Previous(source)),
+                    };
+                    drop(doc);
+                    tracing::info!(target: "plato_prefetch", stage = "legacy-resolved", reader,
+                        generation, direction = ?direction, found = location.is_some(),
+                        lock_ms, resolve_ms = resolving.elapsed().as_secs_f64() * 1000.0);
+                    if let Some(location) = location {
+                        hub.send(Event::LoadPixmap(reader, generation, location)).ok();
+                    }
+                });
+            }
         }
     }
 
@@ -1988,8 +2039,8 @@ impl Reader {
             index += 1;
 
             let neighbors = Neighbors {
-                previous_page: doc.resolve_location(Location::Previous(self.current_page)),
-                next_page: doc.resolve_location(Location::Next(self.current_page)),
+                has_previous_page: doc.has_neighbor(Location::Previous(self.current_page)),
+                has_next_page: doc.has_neighbor(Location::Next(self.current_page)),
             };
 
             drop(doc);
@@ -4467,10 +4518,49 @@ impl View for Reader {
                 self.update(Some(mode), hub, rq, context);
                 true
             },
-            Event::LoadPixmap(location) => {
-                #[cfg(feature = "page-profiling")]
-                let _profile = crate::tap_profile::stage("prefetch LoadPixmap event");
-                self.load_pixmap(location);
+            Event::Prefetch(reader, generation, first, last) => {
+                if reader == self.id && generation == self.prefetch_generation {
+                    #[cfg(feature = "prefetch-profiling")]
+                    tracing::info!(target: "plato_prefetch", stage = "after-submit", reader,
+                        generation, page = self.current_page);
+                    let doc = self.doc.clone();
+                    let hub = hub.clone();
+                    thread::spawn(move || {
+                        #[cfg(feature = "prefetch-profiling")]
+                        let started = Instant::now();
+                        // A foreground request already using the document wins.
+                        let Ok(mut doc) = doc.try_lock() else {
+                            #[cfg(feature = "prefetch-profiling")]
+                            tracing::info!(target: "plato_prefetch", stage = "skipped-busy", reader,
+                                generation);
+                            return;
+                        };
+                        let next = doc.prefetch_neighbor(Location::Next(last));
+                        let previous = doc.prefetch_neighbor(Location::Previous(first));
+                        drop(doc);
+                        #[cfg(feature = "prefetch-profiling")]
+                        tracing::info!(target: "plato_prefetch", stage = "resolved", reader,
+                            generation, next = next.is_some(), previous = previous.is_some(),
+                            resolve_ms = started.elapsed().as_secs_f64() * 1000.0);
+                        if let Some(location) = next {
+                            hub.send(Event::LoadPixmap(reader, generation, location)).ok();
+                        }
+                        if let Some(location) = previous {
+                            hub.send(Event::LoadPixmap(reader, generation, location)).ok();
+                        }
+                    });
+                }
+                true
+            },
+            Event::LoadPixmap(reader, generation, location) => {
+                if reader == self.id && generation == self.prefetch_generation {
+                    #[cfg(feature = "prefetch-profiling")]
+                    let started = Instant::now();
+                    self.load_pixmap(location);
+                    #[cfg(feature = "prefetch-profiling")]
+                    tracing::info!(target: "plato_prefetch", stage = "pixmap-ready", reader,
+                        generation, location, pixmap_ms = started.elapsed().as_secs_f64() * 1000.0);
+                }
                 true
             },
             Event::ComputeChapterTurns(reader, generation, page) => {
@@ -5437,6 +5527,15 @@ impl View for Reader {
             return;
         }
 
+        #[cfg(feature = "prefetch-profiling")]
+        let profile_render = self.render_queued_at.take();
+        #[cfg(feature = "prefetch-profiling")]
+        if let Some((generation, queued)) = profile_render {
+            tracing::info!(target: "plato_prefetch", stage = "render-start", reader = self.id,
+                generation, page = self.current_page,
+                queue_ms = queued.elapsed().as_secs_f64() * 1000.0);
+        }
+
         fb.draw_rectangle(&rect, WHITE);
 
         for chunk in &self.chunks {
@@ -5612,6 +5711,13 @@ impl View for Reader {
             x += bar_width + gap;
             font.render(fb, BLACK, &plan, pt!(x, y));
             *self.dirty_clock.borrow_mut() = false;
+        }
+
+        #[cfg(feature = "prefetch-profiling")]
+        if let Some((generation, queued)) = profile_render {
+            tracing::info!(target: "plato_prefetch", stage = "render-done", reader = self.id,
+                generation, page = self.current_page,
+                queued_ms = queued.elapsed().as_secs_f64() * 1000.0);
         }
     }
 

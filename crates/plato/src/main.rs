@@ -1,5 +1,5 @@
 mod app;
-#[cfg(feature = "layout-profiling")]
+#[cfg(any(feature = "layout-profiling", feature = "prefetch-profiling"))]
 mod layout_profile;
 #[cfg(all(target_arch = "arm", target_env = "musl"))]
 mod kindle;
@@ -8,7 +8,7 @@ use plato_core::anyhow::Error;
 use crate::app::run;
 
 fn main() -> Result<(), Error> {
-    #[cfg(feature = "layout-profiling")]
+    #[cfg(any(feature = "layout-profiling", feature = "prefetch-profiling"))]
     layout_profile::install();
     #[cfg(all(target_arch = "arm", target_env = "musl"))]
     {

@@ -27,8 +27,8 @@ impl BottomBar {
         let id = ID_FEEDER.next();
         let mut children = Vec::new();
         let side = rect.height() as i32;
-        let is_prev_disabled = neighbors.previous_page.is_none();
-        let is_next_disabled = neighbors.next_page.is_none();
+        let is_prev_disabled = !neighbors.has_previous_page;
+        let is_next_disabled = !neighbors.has_next_page;
 
         let prev_rect = rect![rect.min, rect.min + side];
 
@@ -107,7 +107,7 @@ impl BottomBar {
 
     pub fn update_icons(&mut self, neighbors: &Neighbors, rq: &mut RenderQueue) {
         if self.search_mode { return; }
-        let is_prev_disabled = neighbors.previous_page.is_none();
+        let is_prev_disabled = !neighbors.has_previous_page;
 
         if self.is_prev_disabled != is_prev_disabled {
             let index = 0;
@@ -125,7 +125,7 @@ impl BottomBar {
             rq.add(RenderData::new(self.id, prev_rect, UpdateMode::Gui));
         }
 
-        let is_next_disabled = neighbors.next_page.is_none();
+        let is_next_disabled = !neighbors.has_next_page;
 
         if self.is_next_disabled != is_next_disabled {
             let index = self.len() - 1;

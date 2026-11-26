@@ -1055,6 +1055,46 @@ impl Document for EpubDocument {
         }
     }
 
+    fn prefetch_neighbor(&mut self, loc: Location) -> Option<usize> {
+        let (offset, next) = match loc {
+            Location::Next(offset) => (offset, true),
+            Location::Previous(offset) => (offset, false),
+            _ => return None,
+        };
+        let (index, _) = self.vertebra_coordinates(offset)?;
+        let pages = self.cache.get(&index)?;
+        let page = cached_page_index(pages, offset)?;
+        let target = if next && page + 1 == pages.len() {
+            index + 1
+        } else if !next && page == 0 {
+            index.checked_sub(1)?
+        } else {
+            index
+        };
+        // A missing spine can take seconds to paginate. The foreground path
+        // will load it when needed; prefetch must not hold the shared mutex.
+        self.cache.get(&target)?;
+        self.resolve_location(loc)
+    }
+
+    fn has_neighbor(&mut self, loc: Location) -> bool {
+        #[cfg(feature = "legacy-prefetch")]
+        { self.resolve_location(loc).is_some() }
+        #[cfg(not(feature = "legacy-prefetch"))]
+        {
+            let (offset, next) = match loc {
+                Location::Next(offset) => (offset, true),
+                Location::Previous(offset) => (offset, false),
+                _ => return self.resolve_location(loc).is_some(),
+            };
+            let Some((index, _)) = self.vertebra_coordinates(offset) else { return false };
+            let Some(pages) = self.cache.get(&index) else { return false };
+            let Some(page) = cached_page_index(pages, offset) else { return false };
+            if next { page + 1 < pages.len() || index + 1 < self.spine.len() }
+            else { page > 0 || index > 0 }
+        }
+    }
+
     fn words(&mut self, loc: Location) -> Option<(Vec<BoundedText>, usize)> {
         if self.spine.is_empty() {
             return None;
@@ -1318,6 +1358,22 @@ mod chapter_turn_tests {
         assert_eq!(doc.chapter_turns(30, &toc, 0), Some(1));
         assert_eq!(doc.chapter_turns(60, &toc, 0), Some(0));
         assert_eq!(doc.cache.len(), 1);
+    }
+
+    #[cfg(not(feature = "legacy-prefetch"))]
+    #[test]
+    fn neighbor_controls_and_prefetch_do_not_paginate_missing_spines() {
+        let mut doc = document();
+        assert!(doc.has_neighbor(Location::Next(60)));
+        assert!(!doc.has_neighbor(Location::Previous(10)));
+        assert_eq!(doc.prefetch_neighbor(Location::Next(10)), Some(30));
+        assert_eq!(doc.prefetch_neighbor(Location::Next(60)), None);
+        assert_eq!(doc.cache.len(), 1);
+
+        doc.cache.insert(1, vec![vec![DrawCommand::Marker(110)]]);
+        assert_eq!(doc.prefetch_neighbor(Location::Next(60)), Some(110));
+        assert_eq!(doc.prefetch_neighbor(Location::Previous(110)), Some(60));
+        assert_eq!(doc.cache.len(), 2);
     }
 
     #[test]
