@@ -1,6 +1,7 @@
 //! Client side of the reader-hub sync protocol.
 
 pub mod state;
+pub mod sync;
 pub mod wire;
 
 #[cfg(test)]

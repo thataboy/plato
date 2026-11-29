@@ -33,7 +33,8 @@ pub struct LocalSnapshot {
     pub position: Option<Position>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Ordered as a status progresses within a reading cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum LocalStatus {
     New,
     Reading,
