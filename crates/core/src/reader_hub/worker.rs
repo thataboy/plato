@@ -251,7 +251,6 @@ impl<H: Hub, S: StateStore, F: Fn(Notice)> Worker<H, S, F> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reader_hub::adapters::wire::parse_reply;
     use crate::reader_hub::domain::fixtures::*;
     use crate::reader_hub::domain::ports::HubError;
     use crate::reader_hub::domain::queue::record_local;
@@ -263,11 +262,7 @@ mod tests {
     use std::sync::mpsc::{self, Receiver};
     use std::sync::{Arc, Mutex};
 
-    const FIXTURE: &str = include_str!("../../tests/fixtures/reader_hub/manifest.json");
-
-    fn fixture() -> Reply {
-        parse_reply(FIXTURE.as_bytes()).unwrap()
-    }
+    use crate::reader_hub::test_support::{manifest as fixture, TempDir};
 
     #[derive(Default)]
     struct FakeHub {
@@ -319,12 +314,11 @@ mod tests {
         notices: Receiver<Notice>,
         hub: Arc<FakeHub>,
         store: Arc<Mutex<ClientState>>,
-        dir: PathBuf,
+        dir: TempDir,
     }
 
     fn rig(name: &str, state: ClientState, wait: Duration, hub: FakeHub) -> Rig {
-        let dir = std::env::temp_dir().join(format!("reader-hub-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = TempDir::new(name);
         let hub = Arc::new(hub);
         let store = Arc::new(Mutex::new(state));
         let (ntx, notices) = mpsc::channel();
@@ -332,7 +326,7 @@ mod tests {
         let tx = spawn_with(
             move || fake,
             store.clone(),
-            dir.clone(),
+            dir.to_path_buf(),
             wait,
             move |n| {
                 let _ = ntx.send(n);
@@ -353,7 +347,7 @@ mod tests {
         }
 
         /// Stops the worker once it is idle; returns every notice it sent.
-        fn finish(self) -> (Vec<Notice>, ClientState, Arc<FakeHub>, PathBuf) {
+        fn finish(self) -> (Vec<Notice>, ClientState, Arc<FakeHub>, TempDir) {
             drop(self.tx);
             let notices = self.notices.iter().collect();
             let state = self.store.lock().unwrap().clone();
@@ -450,7 +444,6 @@ mod tests {
         );
         assert_eq!(statuses(&notices), vec![StatusLine::Syncing, synced()]);
         assert!(!notices.iter().any(|n| matches!(n, Notice::WantWifi(_))));
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -463,7 +456,7 @@ mod tests {
         let before = queued();
         let r = rig("truncated", before.clone(), WIFI_WAIT, hub);
         r.send(ONLINE);
-        let (notices, state, _, dir) = r.finish();
+        let (notices, state, _, _dir) = r.finish();
         assert_eq!(state.queue, before.queue);
         assert_eq!(state.docs, before.docs);
         assert_eq!(
@@ -471,7 +464,6 @@ mod tests {
             vec![StatusLine::Syncing, StatusLine::Unreachable]
         );
         assert!(!notices.iter().any(|n| matches!(n, Notice::Applied(..))));
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -484,13 +476,12 @@ mod tests {
         let before = queued();
         let r = rig("unauthorized", before.clone(), WIFI_WAIT, hub);
         r.send(ONLINE);
-        let (notices, state, _, dir) = r.finish();
+        let (notices, state, _, _dir) = r.finish();
         assert_eq!(state.queue, before.queue);
         assert_eq!(
             statuses(&notices),
             vec![StatusLine::Syncing, StatusLine::Unauthorized]
         );
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -519,11 +510,10 @@ mod tests {
                 Notice::WantWifi(false),
             ]
         );
-        let (rest, state, hub, dir) = r.finish();
+        let (rest, state, hub, _dir) = r.finish();
         assert!(rest.is_empty());
         assert!(hub.sent.lock().unwrap().is_empty());
         assert_eq!(state.queue.len(), 1);
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -531,12 +521,11 @@ mod tests {
         let r = rig("netup", queued(), WIFI_WAIT, FakeHub::default());
         r.send(OFFLINE);
         r.send(Command::NetUp);
-        let (notices, state, _, dir) = r.finish();
+        let (notices, state, _, _dir) = r.finish();
         assert_eq!(notices[1], Notice::WantWifi(true));
         assert_eq!(notices.last(), Some(&Notice::WantWifi(false)));
         assert_eq!(statuses(&notices), vec![StatusLine::Syncing, synced()]);
         assert!(state.queue.is_empty());
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -568,7 +557,6 @@ mod tests {
             names,
             ["d1-v1.epub".to_string(), "d2-v2.epub".to_string()].into()
         );
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -585,7 +573,6 @@ mod tests {
             plans(&notices)[0].download,
             vec![("d1".into(), "v1".into())]
         );
-        fs::remove_dir_all(dir).unwrap();
     }
 
     fn gated() -> (FakeHub, Receiver<()>, Sender<()>) {
@@ -616,10 +603,9 @@ mod tests {
         release.send(()).unwrap();
         entered.recv().unwrap();
         drop(release);
-        let (notices, _, hub, dir) = r.finish();
+        let (notices, _, hub, _dir) = r.finish();
         assert_eq!(hub.sent.lock().unwrap().len(), 2);
         assert!(!notices.iter().any(|n| matches!(n, Notice::WantWifi(_))));
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -640,7 +626,7 @@ mod tests {
         r.send(Command::Snapshot(local(LocalStatus::Reading, Some(0.5))));
         release.send(()).unwrap();
         drop(release);
-        let (_, state, hub, dir) = r.finish();
+        let (_, state, hub, _dir) = r.finish();
 
         let sent = hub.sent.lock().unwrap().clone();
         assert_eq!(sent.len(), 1);
@@ -654,7 +640,6 @@ mod tests {
             (u.base_rev, u.prev_write_id.as_str()),
             (4, in_flight.as_str())
         );
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -670,6 +655,5 @@ mod tests {
         let (_, _, _, dir) = r.finish();
         assert!(dir.join("d1-v1.epub").exists());
         assert!(!dir.join("d2-v2.epub").exists());
-        fs::remove_dir_all(dir).unwrap();
     }
 }

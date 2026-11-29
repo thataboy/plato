@@ -48,11 +48,11 @@ impl StateStore for JsonFileStore {
 mod tests {
     use super::*;
     use crate::reader_hub::domain::types::{SyncOutcome, SyncResult};
+    use crate::reader_hub::test_support::TempDir;
 
     #[test]
     fn state_save_is_atomic() {
-        let dir = std::env::temp_dir().join(format!("reader-hub-state-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = TempDir::new("state");
         let store = JsonFileStore {
             path: dir.join(STATE_FILE),
         };
@@ -79,6 +79,5 @@ mod tests {
 
         fs::write(&store.path, "{\"queue\": [").unwrap();
         assert_eq!(store.load(), ClientState::default());
-        fs::remove_dir_all(&dir).unwrap();
     }
 }

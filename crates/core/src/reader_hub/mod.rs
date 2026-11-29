@@ -6,6 +6,53 @@ pub mod ui;
 pub mod worker;
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use super::adapters::wire::parse_reply;
+    use super::domain::types::Reply;
+    use std::fs;
+    use std::ops::Deref;
+    use std::path::{Path, PathBuf};
+
+    pub(crate) const MANIFEST: &str = include_str!("../../tests/fixtures/reader_hub/manifest.json");
+
+    /// The manifest fixture: documents d1 (v1) and d2 (v2), one library.
+    pub(crate) fn manifest() -> Reply {
+        parse_reply(MANIFEST.as_bytes()).unwrap()
+    }
+
+    /// An empty directory, removed when dropped.
+    pub(crate) struct TempDir(PathBuf);
+
+    impl TempDir {
+        pub(crate) fn new(name: &str) -> TempDir {
+            let dir = std::env::temp_dir().join(format!("reader-hub-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+    }
+
+    impl Deref for TempDir {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl AsRef<Path> for TempDir {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use crate::settings::Settings;
 

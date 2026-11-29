@@ -247,22 +247,18 @@ fn is_ours(info: &Info) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reader_hub::adapters::wire::parse_reply;
+    use crate::reader_hub::test_support::{manifest, TempDir};
     use crate::reader_hub::domain::queue::record_local;
     use crate::reader_hub::domain::types::{ClientState, DocState, LocalSnapshot};
     use crate::settings::LibraryMode;
     use chrono::{DateTime, Local};
     use std::fs;
 
-    const MANIFEST: &str = include_str!("../../../tests/fixtures/reader_hub/manifest.json");
     const ARTICLE: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/reader_hub/article.epub"
     );
 
-    fn manifest() -> Reply {
-        parse_reply(MANIFEST.as_bytes()).unwrap()
-    }
 
     #[test]
     fn info_from_manifest_document() {
@@ -328,7 +324,7 @@ mod tests {
 
     #[test]
     fn open_document_status_waits_for_close() {
-        let mut lib = library("open-status");
+        let (_home, mut lib) = library("open-status");
         let m = manifest();
         fs::copy(ARTICLE, lib.home.join("d1-v1.epub")).unwrap();
         let plan = Plan { apply_status: vec![("d1".into(), LocalStatus::Finished)], ..Plan::default() };
@@ -340,19 +336,17 @@ mod tests {
         apply_deferred(&mut lib, &m, deferred);
         assert!(deferred.is_empty());
         assert_eq!(entry(&lib, "d1-v1.epub").unwrap().simple_status(), SimpleStatus::Finished);
-        fs::remove_dir_all(&lib.home).unwrap();
     }
 
-    fn library(name: &str) -> Library {
-        let home = std::env::temp_dir().join(format!("reader-hub-plato-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&home);
-        fs::create_dir_all(&home).unwrap();
-        Library::new(&home, LibraryMode::Database).unwrap()
+    fn library(name: &str) -> (TempDir, Library) {
+        let home = TempDir::new(&format!("plato-{name}"));
+        let lib = Library::new(&home, LibraryMode::Database).unwrap();
+        (home, lib)
     }
 
     #[test]
     fn plan_is_applied_to_the_library() {
-        let mut lib = library("apply");
+        let (_home, mut lib) = library("apply");
         let mut m = manifest();
         m.documents[1].ranks.insert("readeck-unread".into(), 0);
         m.documents[0].ranks.insert("readeck-unread".into(), 1);
@@ -437,6 +431,5 @@ mod tests {
         assert!(state.queue.is_empty(), "{:?}", state.queue);
         assert_eq!(document_id(&lib, Path::new("d2-v2.epub")).as_deref(), Some("d2"));
         assert_eq!(document_id(&lib, Path::new("book.epub")), None);
-        fs::remove_dir_all(&lib.home).unwrap();
     }
 }

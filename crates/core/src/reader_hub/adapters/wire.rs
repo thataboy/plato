@@ -313,8 +313,7 @@ mod tests {
     use crate::reader_hub::domain::fixtures::*;
     use crate::reader_hub::domain::queue::record_local;
     use crate::reader_hub::domain::types::LocalStatus;
-
-    const FIXTURE: &str = include_str!("../../../tests/fixtures/reader_hub/manifest.json");
+    use crate::reader_hub::test_support::{manifest, TempDir, MANIFEST as FIXTURE};
 
     #[test]
     fn manifest_fixture_round_trips() {
@@ -507,7 +506,7 @@ mod tests {
     fn http_sync_posts_batch_with_bearer() {
         let (url, req) = serve(http("200 OK", FIXTURE));
         let reply = HttpHub::new(&url, "tok").sync(&batch()).unwrap();
-        assert_eq!(reply, parse_reply(FIXTURE.as_bytes()).unwrap());
+        assert_eq!(reply, manifest());
         let req = req.recv().unwrap();
         assert!(req.starts_with("POST /api/v1/sync HTTP/1.1\r\n"), "{req}");
         assert!(req
@@ -545,8 +544,7 @@ mod tests {
 
     #[test]
     fn http_fetch_downloads_or_fails_on_cut_body() {
-        let dir = std::env::temp_dir().join(format!("reader-hub-fetch-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TempDir::new("fetch");
         let dest = dir.join("f.part");
 
         let (url, req) = serve(http("200 OK", "epub bytes"));
@@ -568,6 +566,5 @@ mod tests {
             HttpHub::new(&url, "t").fetch("v1", &dest),
             Err(HubError::Unreachable)
         );
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

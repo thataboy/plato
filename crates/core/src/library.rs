@@ -924,9 +924,10 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reader_hub::test_support::TempDir;
 
-    fn library(tag: &str, names: &[&str]) -> Library {
-        let home = std::env::temp_dir().join(format!("plato-lib-{}-{}", std::process::id(), tag));
+    fn library(tag: &str, names: &[&str]) -> (TempDir, Library) {
+        let home = TempDir::new(&format!("lib-{tag}"));
         let mut lib = Library::new(&home, LibraryMode::Database).unwrap();
         for (i, name) in names.iter().enumerate() {
             let fp = Fp::from_str(&format!("{:016X}", i + 1)).unwrap();
@@ -935,7 +936,7 @@ mod tests {
             lib.paths.insert(info.file.path.clone(), fp);
             lib.db.insert(fp, info);
         }
-        lib
+        (home, lib)
     }
 
     fn vd(entries: &[(&str, &[&str])]) -> VirtualDirs {
@@ -952,7 +953,7 @@ mod tests {
 
     #[test]
     fn virtual_dirs_list_libraries_as_directories() {
-        let mut lib = library("virtual_dirs_list_libraries_as_directories", &["a", "b", "c"]);
+        let (_home, mut lib) = library("virtual_dirs_list_libraries_as_directories", &["a", "b", "c"]);
         lib.set_virtual_dirs(Some(vd(&[("Readeck", &["a"]), ("Other", &["b"])])));
         let (_, dirs) = lib.list(&lib.home, None, true);
         let expected: BTreeSet<PathBuf> = ["Readeck", "Other"].iter().map(|n| lib.home.join(n)).collect();
@@ -961,7 +962,7 @@ mod tests {
 
     #[test]
     fn virtual_dir_lists_its_documents_in_rank_order() {
-        let mut lib = library("virtual_dir_lists_its_documents_in_rank_order", &["a", "b", "c"]);
+        let (_home, mut lib) = library("virtual_dir_lists_its_documents_in_rank_order", &["a", "b", "c"]);
         lib.set_virtual_dirs(Some(vd(&[("Readeck", &["c", "a", "b"])])));
         let (files, dirs) = lib.list(lib.home.join("Readeck"), None, false);
         assert_eq!(names(&files), ["c", "a", "b"]);
@@ -970,7 +971,7 @@ mod tests {
 
     #[test]
     fn document_in_two_libraries_is_listed_once_at_home() {
-        let mut lib = library("document_in_two_libraries_is_listed_once_at_home", &["a", "b", "c"]);
+        let (_home, mut lib) = library("document_in_two_libraries_is_listed_once_at_home", &["a", "b", "c"]);
         lib.set_virtual_dirs(Some(vd(&[("X", &["b", "a"]), ("Y", &["c", "a"])])));
         let (files, _) = lib.list(&lib.home, None, false);
         assert_eq!(names(&files), ["b", "a", "c"]);
@@ -978,7 +979,7 @@ mod tests {
 
     #[test]
     fn without_virtual_dirs_listing_is_unchanged() {
-        let mut lib = library("without_virtual_dirs_listing_is_unchanged", &["a", "b", "c"]);
+        let (_home, mut lib) = library("without_virtual_dirs_listing_is_unchanged", &["a", "b", "c"]);
         lib.set_virtual_dirs(Some(vd(&[("X", &["a"])])));
         lib.set_virtual_dirs(None);
         let (files, dirs) = lib.list(&lib.home, None, false);
@@ -988,7 +989,7 @@ mod tests {
 
     #[test]
     fn virtual_dir_honours_selected_sort() {
-        let mut lib = library("honours_sort", &["a", "b", "c"]);
+        let (_home, mut lib) = library("honours_sort", &["a", "b", "c"]);
         for (i, t) in ["Zeta", "Alpha", "Mid"].iter().enumerate() {
             lib.db.get_index_mut(i).unwrap().1.title = t.to_string();
         }
