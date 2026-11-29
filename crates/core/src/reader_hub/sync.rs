@@ -64,9 +64,10 @@ pub fn record_local(state: &mut ClientState, docs: &[LocalDoc]) {
             }
             d.last_write_id = u.id;
         }
+        // A document marked New has no reading position, whatever offset Plato reports.
         d.local = LocalSnapshot {
             status: l.status,
-            position: l.position.clone(),
+            position: l.position.clone().filter(|_| l.status != LocalStatus::New),
         };
     }
 }
@@ -251,7 +252,13 @@ fn update(d: &DocState, id: &str, kind: Kind, position: Option<Position>) -> Upd
         cycle,
         cycle_token,
         kind,
-        position,
+        // Every position the client sends is a format-1 approximation,
+        // whatever it was copied from.
+        position: position.map(|p| Position {
+            format: 1,
+            approximate: true,
+            ..p
+        }),
         new_cycle_token: None,
         base_rev: d.adopted.as_ref().map_or(0, |a| a.position_rev),
         prev_write_id: d.last_write_id.clone(),
@@ -526,6 +533,52 @@ mod tests {
         assert!(plan.apply_position.is_empty());
         assert_eq!(s.docs["d"].local.position, Some(pos(0.2)));
         assert_eq!(s.queue[0].cycle, Some(2));
+    }
+
+    #[test]
+    fn restore_after_foreign_position_resends_approximate() {
+        let mut s = reading();
+        let mut foreign = server_state(1, "reading", 0.7, 4, "other");
+        foreign.position.approximate = false;
+        foreign.position.format = 2;
+        adopt(
+            &mut s,
+            &[],
+            manifest(vec![doc("d", foreign)]),
+            &held(),
+            None,
+        );
+        let m = manifest(vec![doc("d", server_state(1, "reading", 0.05, 1, "old"))]);
+        adopt(&mut s, &[], m, &held(), None);
+        let p = s.queue[0].position.as_ref().unwrap();
+        assert_eq!((p.format, p.approximate, p.fraction), (1, true, 0.7));
+    }
+
+    #[test]
+    fn own_unread_adopted_silently() {
+        let mut s = reading();
+        record_local(&mut s, &local(LocalStatus::New, None));
+        let unread = s.queue[0].clone();
+        let mut m = manifest(vec![doc(
+            "d",
+            server_state(2, "unread", 0.0, 4, &unread.id),
+        )]);
+        m.tokens.insert(unread.new_cycle_token.clone().unwrap(), 2);
+        let plan = adopt(&mut s, &[unread.id], m, &held(), None);
+        assert!(plan.apply_position.is_empty());
+        assert!(plan.apply_status.is_empty());
+        assert_eq!(s.docs["d"].adopted.as_ref().unwrap().position_rev, 4);
+    }
+
+    #[test]
+    fn new_document_offset_is_not_a_position() {
+        let mut s = reading();
+        record_local(&mut s, &local(LocalStatus::New, Some(0.3)));
+        assert_eq!(s.docs["d"].local.position, None);
+        record_local(&mut s, &local(LocalStatus::Reading, Some(0.3)));
+        let last = s.queue.last().unwrap();
+        assert_eq!(last.kind, Kind::SetPosition);
+        assert_eq!(last.position, Some(pos(0.3)));
     }
 
     #[test]
