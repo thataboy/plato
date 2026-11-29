@@ -26,8 +26,9 @@ pub struct Session {
     wifi_ours: bool,
 }
 
-/// With `[reader-hub]`, declares its library, never saved to `Settings.toml`. Called right
-/// after loading the settings, so that a saved selection of that library stays valid.
+/// With `[reader-hub]`, declares its library, never saved to `Settings.toml`. Called by Plato
+/// and the emulator right after loading the settings, so that a saved selection of that
+/// library stays valid.
 pub fn declare_library(settings: &mut Settings) {
     let Some(rh) = &settings.reader_hub else { return };
     if !settings.libraries.iter().any(|l| l.path == rh.library_path) {
@@ -46,7 +47,6 @@ pub fn declare_library(settings: &mut Settings) {
 /// is selected.
 pub fn start(context: &mut Context, hub: &Sender<Event>, always_online: bool) {
     let Some(rh) = context.settings.reader_hub.clone() else { return };
-    declare_library(&mut context.settings);
     if let Err(e) = fs::create_dir_all(&rh.library_path) {
         eprintln!("reader-hub: can't create {}: {}", rh.library_path.display(), e);
     }
