@@ -217,10 +217,9 @@ impl<H: Hub, S: StateStore, F: Fn(Notice)> Worker<H, S, F> {
         };
         let sent: Vec<String> = batch.updates.into_iter().map(|u| u.id).collect();
         // A failed download is fetched next time; until then its document is not adopted.
-        let downloaded: Vec<_> = downloads(&reply, &held, self.open().as_deref())
-            .into_iter()
-            .filter(|(id, version)| self.download(id, version))
-            .collect();
+        for (id, version) in downloads(&reply, &held, self.open().as_deref()) {
+            self.download(&id, &version);
+        }
         let held = self.held(&reply);
         let manifest = reply.clone();
         // Read last: a document opened during the downloads is still deferred.
@@ -228,7 +227,6 @@ impl<H: Hub, S: StateStore, F: Fn(Notice)> Worker<H, S, F> {
         let plan = adopt(&mut self.state, &sent, reply, &held, open.as_deref());
         self.save();
         let plan = NativePlan {
-            download: downloaded,
             apply_status: plan.apply_status,
             apply_position: plan
                 .apply_position
@@ -246,15 +244,13 @@ impl<H: Hub, S: StateStore, F: Fn(Notice)> Worker<H, S, F> {
     }
 
     /// Downloads to a `.part` file renamed once complete; a failure is fetched next time.
-    fn download(&self, id: &str, version: &str) -> bool {
+    fn download(&self, id: &str, version: &str) {
         let name = self.dir.join(file_name(id, version));
         let mut part = name.clone().into_os_string();
         part.push(".part");
-        let ok = self.hub.fetch(version, part.as_ref()).is_ok() && fs::rename(&part, &name).is_ok();
-        if !ok {
+        if self.hub.fetch(version, part.as_ref()).is_err() || fs::rename(&part, &name).is_err() {
             let _ = fs::remove_file(&part);
         }
-        ok
     }
 
     /// The documents of `m` whose file is in the library directory.
@@ -592,12 +588,8 @@ mod tests {
             Notice::Applied(p, m) => Some((p.clone(), m.clone())),
             _ => None,
         });
-        let (plan, manifest) = plan.expect("Applied notice");
+        let (_, manifest) = plan.expect("Applied notice");
         assert_eq!(manifest, fixture());
-        assert_eq!(
-            plan.download,
-            vec![("d1".into(), "v1".into()), ("d2".into(), "v2".into())]
-        );
         assert_eq!(
             fs::read_to_string(dir.join("d1-v1.epub")).unwrap(),
             "epub v1"
@@ -705,10 +697,6 @@ mod tests {
         assert_eq!(sent.len(), 2);
         assert!(sent[0].held.is_empty());
         assert_eq!(sent[1].held, [("d1".to_string(), "v1".to_string())].into());
-        assert_eq!(
-            plans(&notices)[1].download,
-            vec![("d2".into(), "v2".into())]
-        );
         // d2, being read elsewhere, gets its state once its file is in.
         let plans = plans(&notices);
         assert!(plans[0].apply_status.iter().all(|(id, _)| id != "d2"));
@@ -738,10 +726,6 @@ mod tests {
         assert!(dir.join("d1-v1.epub").exists());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no .part, no d2");
         assert_eq!(statuses(&notices), vec![StatusLine::Syncing, synced()]);
-        assert_eq!(
-            plans(&notices)[0].download,
-            vec![("d1".into(), "v1".into())]
-        );
     }
 
     fn gated() -> (FakeHub, Receiver<()>, Sender<()>) {

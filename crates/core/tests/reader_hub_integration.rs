@@ -227,13 +227,12 @@ impl Drop for Device {
 fn first_sync_downloads_the_library() {
     let Some(stack) = stack() else { return };
     let device = Device::new(&stack, "first");
-    let (plan, reply) = device.sync();
+    let (_, reply) = device.sync();
     // A failed earlier test may have left its bookmark: check the seeded articles, not a count.
     let titles: Vec<&str> = reply.documents.iter().map(|d| d.title.as_str()).collect();
     for seeded in SEEDED {
         assert!(titles.contains(&seeded), "{seeded} missing from {titles:?}");
     }
-    assert_eq!(plan.download.len(), reply.documents.len());
     for d in &reply.documents {
         let size = fs::metadata(device.dir.join(file_name(&d.id, &d.file)))
             .unwrap()
