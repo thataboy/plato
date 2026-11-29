@@ -26,6 +26,9 @@ use std::time::{Duration, Instant};
 /// How long a sync waits for Wi-Fi it asked for.
 pub const WIFI_WAIT: Duration = Duration::from_secs(45);
 
+/// The download progress is shown at most this often: each change repaints the status line.
+pub const PROGRESS_EVERY: Duration = Duration::from_secs(2);
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     /// `online`: whether Wi-Fi is up when the sync is asked for.
@@ -52,6 +55,8 @@ pub enum Notice {
 #[derive(Debug, Clone, PartialEq)]
 pub enum StatusLine {
     Syncing,
+    /// Files fetched in this pass, failures included, out of `total`.
+    Downloading { done: usize, total: usize },
     /// Local time, like "19 h 26".
     SyncedAt(String),
     /// Updates still queued.
@@ -64,6 +69,7 @@ impl fmt::Display for StatusLine {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             StatusLine::Syncing => write!(f, "Synchronisation…"),
+            StatusLine::Downloading { done, total } => write!(f, "Téléchargement {done}/{total}"),
             StatusLine::SyncedAt(t) => write!(f, "Synchronisé à {t}"),
             StatusLine::Offline(n) => write!(f, "Hors ligne, {n} en attente"),
             StatusLine::Unreachable => write!(f, "Serveur injoignable"),
@@ -83,7 +89,7 @@ pub fn spawn(
     };
     let dir = settings.library_path.clone();
     let hub = move || HttpHub::new(&settings.url, &settings.token);
-    spawn_with(hub, store, dir, open, WIFI_WAIT, notices)
+    spawn_with(hub, store, dir, open, WIFI_WAIT, PROGRESS_EVERY, notices)
 }
 
 /// `hub` is built on the worker thread.
@@ -93,6 +99,7 @@ pub(crate) fn spawn_with<H: Hub>(
     dir: PathBuf,
     open: Open,
     wifi_wait: Duration,
+    progress_every: Duration,
     notices: impl Fn(Notice) + Send + 'static,
 ) -> Sender<Command> {
     let (tx, rx) = mpsc::channel();
@@ -111,6 +118,7 @@ pub(crate) fn spawn_with<H: Hub>(
             dir,
             open,
             wifi_wait,
+            progress_every,
             notify: notices,
             rx,
         };
@@ -127,6 +135,7 @@ struct Worker<H, S, F> {
     state: ClientState,
     open: Open,
     wifi_wait: Duration,
+    progress_every: Duration,
     notify: F,
     rx: Receiver<Command>,
 }
@@ -217,9 +226,7 @@ impl<H: Hub, S: StateStore, F: Fn(Notice)> Worker<H, S, F> {
         };
         let sent: Vec<String> = batch.updates.into_iter().map(|u| u.id).collect();
         // A failed download is fetched next time; until then its document is not adopted.
-        for (id, version) in downloads(&reply, &held, self.open().as_deref()) {
-            self.download(&id, &version);
-        }
+        self.download_all(&downloads(&reply, &held, self.open().as_deref()));
         let held = self.held(&reply);
         let manifest = reply.clone();
         // Read last: a document opened during the downloads is still deferred.
@@ -241,6 +248,26 @@ impl<H: Hub, S: StateStore, F: Fn(Notice)> Worker<H, S, F> {
         (self.notify)(Notice::Applied(plan, manifest));
         let at = chrono::Local::now().format("%-H h %M").to_string();
         self.finish(SyncResult::Ok, StatusLine::SyncedAt(at));
+    }
+
+    /// Downloads `todo`, showing the progress at start, at the end, and at most every
+    /// `progress_every` in between.
+    fn download_all(&self, todo: &[(String, String)]) {
+        if todo.is_empty() {
+            return;
+        }
+        let total = todo.len();
+        let show = |done| (self.notify)(Notice::Status(StatusLine::Downloading { done, total }));
+        show(0);
+        let mut shown = Instant::now();
+        for (i, (id, version)) in todo.iter().enumerate() {
+            self.download(id, version);
+            if i + 1 < total && shown.elapsed() >= self.progress_every {
+                show(i + 1);
+                shown = Instant::now();
+            }
+        }
+        show(total);
     }
 
     /// Downloads to a `.part` file renamed once complete; a failure is fetched next time.
@@ -420,6 +447,11 @@ mod tests {
     }
 
     fn rig(name: &str, state: ClientState, wait: Duration, hub: FakeHub) -> Rig {
+        rig_every(name, state, wait, hub, PROGRESS_EVERY)
+    }
+
+    /// `every`: the download progress interval.
+    fn rig_every(name: &str, state: ClientState, wait: Duration, hub: FakeHub, every: Duration) -> Rig {
         let dir = TempDir::new(name);
         let hub = Arc::new(hub);
         let store = Arc::new(Mutex::new(state));
@@ -432,6 +464,7 @@ mod tests {
             dir.to_path_buf(),
             open.clone(),
             wait,
+            every,
             move |n| {
                 let _ = ntx.send(n);
             },
@@ -545,6 +578,47 @@ mod tests {
         StatusLine::SyncedAt(String::new())
     }
 
+    fn downloading(done: usize, total: usize) -> StatusLine {
+        StatusLine::Downloading { done, total }
+    }
+
+    #[test]
+    fn download_progress_is_throttled() {
+        let r = rig_every(
+            "progress",
+            ClientState::default(),
+            WIFI_WAIT,
+            FakeHub::default(),
+            Duration::ZERO,
+        );
+        r.send(ONLINE);
+        let (notices, ..) = r.finish();
+        assert_eq!(
+            statuses(&notices),
+            vec![
+                StatusLine::Syncing,
+                downloading(0, 2),
+                downloading(1, 2),
+                downloading(2, 2),
+                synced()
+            ]
+        );
+    }
+
+    #[test]
+    fn no_progress_without_downloads() {
+        let mut s = ClientState::default();
+        s.manifest = Some(fixture());
+        let r = rig("no-progress", s, WIFI_WAIT, FakeHub::default());
+        for f in ["d1-v1.epub", "d2-v2.epub"] {
+            fs::write(r.dir.join(f), "epub").unwrap();
+        }
+        r.send(ONLINE);
+        let (notices, _, hub, _dir) = r.finish();
+        assert_eq!(hub.sent.lock().unwrap()[0].held.len(), 2);
+        assert_eq!(statuses(&notices), vec![StatusLine::Syncing, synced()]);
+    }
+
     /// A client holding doc "d" with one finished-reading update queued.
     fn queued() -> ClientState {
         let mut s = reading();
@@ -565,6 +639,10 @@ mod tests {
         );
         assert_eq!(StatusLine::Unreachable.to_string(), "Serveur injoignable");
         assert_eq!(StatusLine::Unauthorized.to_string(), "Jeton refusé");
+        assert_eq!(
+            StatusLine::Downloading { done: 3, total: 12 }.to_string(),
+            "Téléchargement 3/12"
+        );
         assert_eq!(file_name("d1", "0123456789abcdef"), "d1-0123456789ab.epub");
         assert_eq!(file_name("d1", "v1"), "d1-v1.epub");
     }
@@ -598,7 +676,10 @@ mod tests {
             fs::read_to_string(dir.join("d2-v2.epub")).unwrap(),
             "epub v2"
         );
-        assert_eq!(statuses(&notices), vec![StatusLine::Syncing, synced()]);
+        assert_eq!(
+            statuses(&notices),
+            vec![StatusLine::Syncing, downloading(0, 2), downloading(2, 2), synced()]
+        );
         assert!(!notices.iter().any(|n| matches!(n, Notice::WantWifi(_))));
     }
 
@@ -680,7 +761,10 @@ mod tests {
         let (notices, state, _, _dir) = r.finish();
         assert_eq!(notices[1], Notice::WantWifi(true));
         assert_eq!(notices.last(), Some(&Notice::WantWifi(false)));
-        assert_eq!(statuses(&notices), vec![StatusLine::Syncing, synced()]);
+        assert_eq!(
+            statuses(&notices),
+            vec![StatusLine::Syncing, downloading(0, 2), downloading(2, 2), synced()]
+        );
         assert!(state.queue.is_empty());
     }
 
@@ -725,7 +809,11 @@ mod tests {
         let (notices, _, _, dir) = r.finish();
         assert!(dir.join("d1-v1.epub").exists());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no .part, no d2");
-        assert_eq!(statuses(&notices), vec![StatusLine::Syncing, synced()]);
+        // Failures count as done.
+        assert_eq!(
+            statuses(&notices),
+            vec![StatusLine::Syncing, downloading(0, 2), downloading(2, 2), synced()]
+        );
     }
 
     fn gated() -> (FakeHub, Receiver<()>, Sender<()>) {
