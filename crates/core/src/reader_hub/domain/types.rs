@@ -1,0 +1,161 @@
+//! The sync domain's own types. The serde derives serve the client state file only;
+//! the server's JSON is mirrored outside the domain.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// The updates the client sends, and the files it holds (document ID → file version).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Batch {
+    pub updates: Vec<Update>,
+    pub held: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Kind {
+    SetPosition,
+    MarkRead,
+    MarkUnread,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Update {
+    pub id: String,
+    pub document_id: String,
+    pub cycle: Option<i64>,
+    pub cycle_token: Option<String>,
+    pub kind: Kind,
+    pub position: Option<Position>,
+    pub new_cycle_token: Option<String>,
+    pub base_rev: i64,
+    pub prev_write_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Position {
+    pub format: u32,
+    pub file: String,
+    pub spine: usize,
+    pub fraction: f64,
+    pub approximate: bool,
+}
+
+/// The server's reconciled answer to a batch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Reply {
+    pub libraries: Vec<LibraryDef>,
+    pub documents: Vec<ServerDoc>,
+    pub tokens: BTreeMap<String, i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SortKey {
+    pub field: String,
+    pub desc: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LibraryDef {
+    pub id: String,
+    pub name: String,
+    pub sources: Vec<String>,
+    pub labels: Vec<String>,
+    pub status: String,
+    pub sort: Vec<SortKey>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ServerDoc {
+    pub id: String,
+    pub source: String,
+    pub title: String,
+    pub site: String,
+    pub lang: String,
+    pub description: String,
+    pub authors: Vec<String>,
+    pub labels: Vec<String>,
+    /// RFC 3339, kept as the server sent it.
+    pub added_at: String,
+    pub file: String,
+    pub file_size: u64,
+    pub state: ServerState,
+    pub ranks: BTreeMap<String, usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ServerState {
+    pub cycle: i64,
+    /// unread | reading | read
+    pub status: String,
+    pub position: Position,
+    pub position_rev: i64,
+    pub position_write_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ClientState {
+    pub queue: Vec<Update>,
+    pub docs: BTreeMap<String, DocState>,
+    pub tokens: BTreeMap<String, i64>,
+    pub manifest: Option<Reply>,
+    pub last_sync: Option<SyncOutcome>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DocState {
+    pub adopted: Option<ServerState>,
+    pub last_write_id: String,
+    pub local: LocalSnapshot,
+    pub pending_cycle_token: Option<String>,
+}
+
+/// What the client last recorded from Plato for a document.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LocalSnapshot {
+    pub status: LocalStatus,
+    pub position: Option<Position>,
+}
+
+/// Ordered as a status progresses within a reading cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum LocalStatus {
+    New,
+    Reading,
+    Finished,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SyncOutcome {
+    /// RFC 3339, local time.
+    pub at: String,
+    pub result: SyncResult,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SyncResult {
+    Ok,
+    Offline,
+    Unreachable,
+    Unauthorized,
+}
+
+/// Plato's current view of a reader-hub document.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalDoc {
+    pub id: String,
+    pub status: LocalStatus,
+    pub position: Option<Position>,
+    pub open: bool,
+}
+
+/// What Plato must do after a reply was adopted.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Plan {
+    /// (document ID, file version)
+    pub download: Vec<(String, String)>,
+    pub delete: Vec<String>,
+    pub apply_status: Vec<(String, LocalStatus)>,
+    pub apply_position: Vec<(String, Position)>,
+    /// Open documents whose position changed on the server: offer the jump.
+    pub deferred: Vec<String>,
+}

@@ -1,10 +1,10 @@
-// Nested so that `cargo test -p plato-core reader_hub::position` selects these tests.
+// Nested so that `cargo test -p plato-core reader_hub::epub` selects these tests.
 mod reader_hub {
-    mod position {
+    mod epub {
         use plato_core::document::epub::EpubDocument;
         use plato_core::document::{Document, Location, TextLocation};
-        use plato_core::reader_hub::position::{to_native, to_protocol};
-        use plato_core::reader_hub::wire::Position;
+        use plato_core::reader_hub::adapters::epub::{to_native, to_protocol};
+        use plato_core::reader_hub::domain::types::Position;
         use plato_core::settings::DEFAULT_FONT_SIZE;
 
         const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/reader_hub/article.epub");

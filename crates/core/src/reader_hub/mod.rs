@@ -1,9 +1,7 @@
 //! Client side of the reader-hub sync protocol.
 
-pub mod position;
-pub mod state;
-pub mod sync;
-pub mod wire;
+pub mod adapters;
+pub mod domain;
 
 #[cfg(test)]
 mod tests {

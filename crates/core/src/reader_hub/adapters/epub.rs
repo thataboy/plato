@@ -10,7 +10,7 @@
 use crate::document::epub::EpubDocument;
 use crate::document::html::dom::{NodeData, NodeRef};
 use crate::document::html::xml::XmlParser;
-use super::wire::Position;
+use crate::reader_hub::domain::types::Position;
 
 pub fn to_protocol(doc: &mut EpubDocument, version: &str, offset: usize) -> Option<Position> {
     let (spine, start) = doc.vertebra_coordinates(offset)?;
