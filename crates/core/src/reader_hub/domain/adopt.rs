@@ -146,11 +146,6 @@ pub fn adopt(
     }
 
     let listed: BTreeSet<&str> = reply.documents.iter().map(|d| d.id.as_str()).collect();
-    plan.delete = held
-        .keys()
-        .filter(|id| !listed.contains(id.as_str()) && Some(id.as_str()) != open)
-        .cloned()
-        .collect();
     state
         .docs
         .retain(|id, _| listed.contains(id.as_str()) || Some(id.as_str()) == open);
@@ -169,7 +164,7 @@ fn local_status(status: &str) -> LocalStatus {
 #[cfg(test)]
 mod tests {
     use super::super::fixtures::*;
-    use super::super::queue::{record_local, take_batch};
+    use super::super::queue::record_local;
     use super::super::types::ClientState;
     use super::*;
 
@@ -188,9 +183,7 @@ mod tests {
     fn updates_queued_during_flight_survive_ack() {
         let mut s = reading();
         record_local(&mut s, &local(LocalStatus::Finished, Some(0.1)));
-        let batch = take_batch(&s, &held());
-        assert_eq!(batch.held, held());
-        let sent: Vec<String> = batch.updates.iter().map(|u| u.id.clone()).collect();
+        let sent = ids(&s);
         record_local(&mut s, &local(LocalStatus::Finished, Some(0.3)));
         let b = s.queue[1].id.clone();
         let m = manifest(vec![doc("d", server_state(1, "read", 0.1, 3, "w0"))]);
@@ -376,7 +369,7 @@ mod tests {
     }
 
     #[test]
-    fn downloads_and_deletes_skip_open_document() {
+    fn downloads_skip_open_document() {
         let held = BTreeMap::from([
             ("old".to_string(), "v0".to_string()),
             ("gone".to_string(), "v0".to_string()),
@@ -392,12 +385,7 @@ mod tests {
         assert_eq!(downloads(&m, &held, Some("old")), vec![("new".into(), "v1".into())]);
 
         let mut s = ClientState::default();
-        let plan = adopt(&mut s, &[], m.clone(), &held, None);
-        assert_eq!(plan.delete, vec!["gone".to_string()]);
-        assert_eq!(s.manifest, Some(m.clone()));
-        assert!(s.docs.contains_key("new"));
-
-        let plan = adopt(&mut s, &[], m, &held, Some("gone"));
-        assert!(plan.delete.is_empty());
+        adopt(&mut s, &[], m.clone(), &held, None);
+        assert_eq!(s.manifest, Some(m));
     }
 }

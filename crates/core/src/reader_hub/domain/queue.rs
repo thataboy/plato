@@ -1,9 +1,8 @@
 //! Turning local reading-state changes into queued updates.
 
 use super::types::{
-    Batch, ClientState, DocState, Kind, LocalDoc, LocalSnapshot, LocalStatus, Position, Update,
+    ClientState, DocState, Kind, LocalDoc, LocalSnapshot, LocalStatus, Position, Update,
 };
-use std::collections::BTreeMap;
 
 /// Queues the updates that bring the server to Plato's view of `docs`.
 pub fn record_local(state: &mut ClientState, docs: &[LocalDoc]) {
@@ -55,13 +54,6 @@ pub fn record_local(state: &mut ClientState, docs: &[LocalDoc]) {
             status: l.status,
             position: l.position.clone().filter(|_| l.status != LocalStatus::New),
         };
-    }
-}
-
-pub fn take_batch(state: &ClientState, held: &BTreeMap<String, String>) -> Batch {
-    Batch {
-        updates: state.queue.clone(),
-        held: held.clone(),
     }
 }
 

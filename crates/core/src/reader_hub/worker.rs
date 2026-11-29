@@ -4,12 +4,12 @@ use super::adapters::epub;
 use super::adapters::store::{JsonFileStore, STATE_FILE};
 use super::adapters::wire::HttpHub;
 use super::domain::adopt::{adopt, downloads};
-pub use super::domain::file_name;
+use super::domain::file_name;
 use super::domain::ports::{Hub, HubError, StateStore};
-use super::domain::queue::{record_local, take_batch};
+use super::domain::queue::record_local;
 use super::domain::types::{
-    ClientState, LocalDoc, LocalStatus, NativeDoc, NativePlan, Position, Reply, SyncOutcome,
-    SyncResult,
+    Batch, ClientState, LocalDoc, LocalStatus, NativeDoc, NativePlan, Position, Reply,
+    SyncOutcome, SyncResult,
 };
 use crate::document::epub::EpubDocument;
 use crate::document::Document;
@@ -134,7 +134,7 @@ struct Worker<H, S, F> {
 impl<H: Hub, S: StateStore, F: Fn(Notice)> Worker<H, S, F> {
     /// Commands are read only between passes and during the Wi-Fi wait: those sent while a
     /// batch is in flight wait in the channel, so `record_local` never runs between
-    /// `take_batch` and the adoption of its reply.
+    /// taking a batch and the adoption of its reply.
     fn run(&mut self) {
         while let Ok(cmd) = self.rx.recv() {
             let mut next = self.handle(cmd);
@@ -202,7 +202,10 @@ impl<H: Hub, S: StateStore, F: Fn(Notice)> Worker<H, S, F> {
 
     fn post(&mut self) {
         let held = self.state.manifest.as_ref().map(|m| self.held(m)).unwrap_or_default();
-        let batch = take_batch(&self.state, &held);
+        let batch = Batch {
+            updates: self.state.queue.clone(),
+            held: held.clone(),
+        };
         let reply = match self.hub.sync(&batch) {
             Ok(r) => r,
             Err(HubError::Unauthorized) => {
@@ -288,6 +291,7 @@ impl<H: Hub, S: StateStore, F: Fn(Notice)> Worker<H, S, F> {
         self.open.lock().unwrap().clone()
     }
 
+    /// Records the outcome (read by tools/e2e) and shows it.
     fn finish(&mut self, result: SyncResult, status: StatusLine) {
         self.state.last_sync = Some(SyncOutcome {
             at: chrono::Local::now().to_rfc3339(),

@@ -1,8 +1,7 @@
 //! JSON exchanged with reader-hub; field names match the server's `wire.go`.
 
-use crate::reader_hub::domain::adopt::adopt;
 use crate::reader_hub::domain::ports::{Hub, HubError};
-use crate::reader_hub::domain::types::{self as domain, Batch, ClientState, Plan, Reply};
+use crate::reader_hub::domain::types::{self as domain, Batch, Reply};
 use reqwest::blocking::{Client, Response};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -101,31 +100,13 @@ pub struct State {
     pub position_write_id: String,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum ReplyError {
-    Malformed,
-    Incomplete,
-}
-
-/// Parses a sync reply, refusing truncated or partial manifests.
-pub fn parse_reply(body: &[u8]) -> Result<Reply, ReplyError> {
-    let m: Manifest = serde_json::from_slice(body).map_err(|_| ReplyError::Malformed)?;
+/// Parses a sync reply, refusing truncated, partial or malformed manifests.
+pub fn parse_reply(body: &[u8]) -> Result<Reply, HubError> {
+    let m: Manifest = serde_json::from_slice(body).map_err(|_| HubError::Incomplete)?;
     if !m.complete || m.documents.len() != m.count {
-        return Err(ReplyError::Incomplete);
+        return Err(HubError::Incomplete);
     }
     Ok(m.into())
-}
-
-/// Parses then adopts a reply; a reply that does not parse changes nothing.
-pub fn apply_reply(
-    state: &mut ClientState,
-    sent: &[String],
-    body: &[u8],
-    held: &BTreeMap<String, String>,
-    open: Option<&str>,
-) -> Result<Plan, ReplyError> {
-    let reply = parse_reply(body)?;
-    Ok(adopt(state, sent, reply, held, open))
 }
 
 /// The reader-hub server over HTTP.
@@ -177,7 +158,7 @@ impl Hub for HttpHub {
             .json(&SyncRequest::from(batch))
             .send();
         let body = checked(r)?.bytes().map_err(|_| HubError::Unreachable)?;
-        parse_reply(&body).map_err(|_| HubError::Incomplete)
+        parse_reply(&body)
     }
 
     fn fetch(&self, version: &str, dest: &Path) -> Result<(), HubError> {
@@ -320,8 +301,6 @@ impl From<Document> for domain::ServerDoc {
 mod tests {
     use super::*;
     use crate::reader_hub::domain::fixtures::*;
-    use crate::reader_hub::domain::queue::record_local;
-    use crate::reader_hub::domain::types::LocalStatus;
     use crate::reader_hub::test_support::{manifest, TempDir, MANIFEST as FIXTURE};
 
     #[test]
@@ -340,15 +319,15 @@ mod tests {
         let not_complete = FIXTURE.replace("\"complete\":true", "\"complete\":false");
         assert_eq!(
             parse_reply(not_complete.as_bytes()),
-            Err(ReplyError::Incomplete)
+            Err(HubError::Incomplete)
         );
         let bad_count = FIXTURE.replace("\"count\":2", "\"count\":3");
         assert_eq!(
             parse_reply(bad_count.as_bytes()),
-            Err(ReplyError::Incomplete)
+            Err(HubError::Incomplete)
         );
         let half = &FIXTURE.as_bytes()[..FIXTURE.len() / 2];
-        assert_eq!(parse_reply(half), Err(ReplyError::Malformed));
+        assert_eq!(parse_reply(half), Err(HubError::Incomplete));
     }
 
     #[test]
@@ -370,23 +349,6 @@ mod tests {
         assert_eq!(o["kind"], "mark_unread");
         assert_eq!(o["cycle_token"], "t");
         assert_eq!(o["new_cycle_token"], "n");
-    }
-
-    #[test]
-    fn truncated_reply_changes_nothing() {
-        let mut s = reading();
-        record_local(&mut s, &local(LocalStatus::Finished, Some(0.1)));
-        let before = s.clone();
-        let sent = ids(&s);
-        let body = FIXTURE;
-        let half = &body.as_bytes()[..body.len() / 2];
-        assert_eq!(
-            apply_reply(&mut s, &sent, half, &held(), None),
-            Err(ReplyError::Malformed)
-        );
-        assert_eq!(s, before);
-        assert!(apply_reply(&mut s, &sent, body.as_bytes(), &held(), None).is_ok());
-        assert!(s.queue.is_empty());
     }
 
     #[test]

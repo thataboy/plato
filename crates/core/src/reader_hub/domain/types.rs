@@ -98,6 +98,7 @@ pub struct ClientState {
     pub docs: BTreeMap<String, DocState>,
     pub tokens: BTreeMap<String, i64>,
     pub manifest: Option<Reply>,
+    /// Read by tools/e2e to wait for a sync.
     pub last_sync: Option<SyncOutcome>,
 }
 
@@ -170,7 +171,6 @@ pub struct NativePlan {
 /// What Plato must do after a reply was adopted.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Plan {
-    pub delete: Vec<String>,
     pub apply_status: Vec<(String, LocalStatus)>,
     pub apply_position: Vec<(String, Position)>,
 }

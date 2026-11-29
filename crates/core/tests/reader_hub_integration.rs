@@ -19,7 +19,8 @@ use plato_core::reader_hub::adapters::epub::{to_native, to_protocol};
 use plato_core::reader_hub::domain::types::{
     LocalStatus, NativeDoc, NativePlan as Plan, Position, Reply,
 };
-use plato_core::reader_hub::worker::{file_name, spawn, Command, Notice, StatusLine};
+use plato_core::reader_hub::domain::file_name;
+use plato_core::reader_hub::worker::{spawn, Command, Notice, StatusLine};
 use plato_core::settings::ReaderHubSettings;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
