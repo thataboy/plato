@@ -155,6 +155,26 @@ pub struct Settings {
     pub themes: Vec<Theme>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub css_styles: Vec<CssStyle>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reader_hub: Option<ReaderHubSettings>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct ReaderHubSettings {
+    pub url: String,
+    pub token: String,
+    pub library_path: PathBuf,
+}
+
+impl Default for ReaderHubSettings {
+    fn default() -> Self {
+        ReaderHubSettings {
+            url: String::new(),
+            token: String::new(),
+            library_path: PathBuf::from("/mnt/onboard/.reader-hub"),
+        }
+    }
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -722,6 +742,7 @@ impl Default for Settings {
                     .. Default::default()
                 },
             ],
+            reader_hub: None,
             css_styles: vec![
                 CssStyle {
                     name: "Main paragraph".to_string(),
