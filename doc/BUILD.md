@@ -97,3 +97,13 @@ You can install the importer with:
 ```sh
 ./install-importer.sh
 ```
+
+
+## Build Kobo reproductible (reader-kobo)
+
+`tools/kobo-build.sh` prépare l'environnement et enchaîne `./build.sh` puis `./dist.sh`, ce qui produit `dist/`. Variables : `KOBO_TC_BIN` (dossier des `arm-linux-gnueabihf-*`, koxtoolchain kobov4) et `PATCHELF_BIN` (dossier de `patchelf`).
+
+## Développement sur l'hôte
+
+- `tools/dev-env.sh` : compile MuPDF en bibliothèques statiques hôte, pour `cargo test` et l'émulateur.
+- `tools/emu-start.sh` : lance l'émulateur ; `tools/emu` pilote l'émulateur lancé.

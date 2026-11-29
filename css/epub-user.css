@@ -1,0 +1,24 @@
+/* Readeck : encadré d'informations en tête d'article (site, date, auteur, lien, temps de lecture).
+   Le moteur de Plato ignore le raccourci `list-style` et les bordures : sans puces ni retrait,
+   en plus petit, détaché du texte par des marges. */
+body ul.info {
+	list-style-type: none;
+	margin: 0.5em 0 2em 0;
+	padding: 0;
+	font-size: 0.85em;
+	color: #444;
+}
+
+body ul.info li {
+	margin: 0.2em 0;
+}
+
+body ul.info img.icon {
+	display: inline;
+	height: 1em;
+	width: auto;
+}
+
+body p.desc {
+	font-style: italic;
+}

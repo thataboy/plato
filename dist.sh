@@ -33,7 +33,7 @@ cp -R icons dist
 cp -R resources dist
 cp -R fonts dist
 cp -R css dist
-find dist/css -name '*-user.css' -delete
+find dist/css -name '*-user.css' ! -name epub-user.css -delete
 find dist/keyboard-layouts -name '*-user.json' -delete
 find dist/hyphenation-patterns -name '*.bounds' -delete
 find dist/scripts -name 'wifi-*-*.sh' -delete
@@ -45,3 +45,9 @@ cp LICENSE-AGPLv3 dist
 patchelf --remove-rpath dist/libs/*
 
 arm-linux-gnueabihf-strip dist/plato dist/libs/*
+
+# The toolchain stamps the binary with a kernel ABI note (4.1.0); drop it so
+# older Kobo kernels do not matter.
+for f in dist/plato dist/libs/*; do
+	arm-linux-gnueabihf-objcopy --remove-section .note.ABI-tag "$f"
+done
