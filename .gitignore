@@ -12,6 +12,7 @@
 /.thumbnail-previews
 /.trash
 /css/*-user.css
+!/css/epub-user.css
 /hyphenation-patterns
 /dictionaries
 /dist

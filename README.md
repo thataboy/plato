@@ -1,3 +1,29 @@
+# reader-kobo
+
+Kobo client for [reader-hub](https://github.com/Crocmagnon/reader-hub), the reading sync server: it fetches articles (Readeck) and syncs reading state. It is a fork of [Plato](https://github.com/baskerville/plato) by Bastien Dejean, through [thataboy's fork](https://github.com/thataboy/plato). License: AGPL-3.0.
+
+### Installation (reader-kobo)
+
+1. Build the package (see [doc/BUILD.md](doc/BUILD.md), `tools/kobo-build.sh`) and copy the contents of `dist/` to `/mnt/onboard/.adds/reader-kobo/` on the e-reader.
+2. With [NickelMenu](https://pgaskin.net/NickelMenu/), create `/mnt/onboard/.adds/nm/reader-hub` with the line from `contrib/nickelmenu-reader-hub`:
+
+   ```
+   menu_item : main : Reader hub : cmd_spawn : quiet : exec /mnt/onboard/.adds/reader-kobo/plato.sh
+   ```
+
+3. Create `/mnt/onboard/.adds/reader-kobo/Settings.toml` from `Settings-sample.toml` and add:
+
+   ```toml
+   [reader-hub]
+   url = "https://reader-hub.example"
+   token = "<device token>"
+
+   [reader]
+   ignore-document-css = true  # recommended: Readeck article CSS is replaced by css/epub-user.css
+   ```
+
+---
+
 ![Logo](artworks/plato-logo.svg)
 
 *Plato* is a document reader for *Kobo*'s e-readers, created by [Bastien Dejean](https://github.com/baskerville)

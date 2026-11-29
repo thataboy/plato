@@ -97,3 +97,13 @@ You can install the importer with:
 ```sh
 ./install-importer.sh
 ```
+
+
+## Reproducible Kobo build (reader-kobo)
+
+`tools/kobo-build.sh` sets up the environment and runs `./build.sh` then `./dist.sh`, producing `dist/`. It reads `KOBO_TC_BIN` (default `~/.cache/kobo-tc/tcbin`, the `arm-linux-gnueabihf-*` binaries) and `PATCHELF_BIN` (default `~/.cache/kobo-tc/pbin`, holding `patchelf`). `~/.cache/kobo-tc` was built by unpacking the koxtoolchain `kobov4` release into `tc4/`, symlinking its `arm-kobov4-linux-gnueabihf-*` binaries as `tcbin/arm-linux-gnueabihf-*`, and putting a `patchelf` binary in `pbin/`.
+
+## Host development
+
+- `tools/dev-env.sh`: builds MuPDF as host static libraries, for `cargo test` and the emulator.
+- `tools/emu-start.sh`: starts the emulator; `tools/emu` drives it.
