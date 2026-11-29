@@ -46,6 +46,7 @@ pub struct Context {
     pub covered: bool,
     pub shared: bool,
     pub online: bool,
+    pub reader_hub: Option<crate::reader_hub::ui::Session>,
 }
 
 impl Context {
@@ -60,7 +61,7 @@ impl Context {
                   keyboard_layouts: BTreeMap::new(), input_history: FxHashMap::default(),
                   battery, frontlight, lightsensor, notification_index: 0,
                   kb_rect: Rectangle::default(), rng, plugged: false, covered: false,
-                  shared: false, online: false }
+                  shared: false, online: false, reader_hub: None }
     }
 
     pub fn batch_import(&mut self) {

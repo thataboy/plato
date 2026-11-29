@@ -59,7 +59,8 @@ const DEFAULT_ROTATION: i8 = 1;
 const CLOCK_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
 pub fn build_context(fb: Box<dyn Framebuffer>) -> Result<Context, Error> {
-    let settings = load_toml::<Settings, _>(SETTINGS_PATH)?;
+    let mut settings = load_toml::<Settings, _>(SETTINGS_PATH)?;
+    plato_core::reader_hub::ui::declare_library(&mut settings);
     let library_settings = &settings.libraries[settings.selected_library];
     let library = Library::new(&library_settings.path, library_settings.mode)?;
 
@@ -279,6 +280,7 @@ fn main() -> Result<(), Error> {
 
     let mut history: Vec<Box<dyn View>> = Vec::new();
     let mut rq = RenderQueue::new();
+    plato_core::reader_hub::ui::start(&mut context, &tx, true);
     let mut view: Box<dyn View> = Box::new(Home::new(context.fb.rect(), &tx,
                                                      &mut rq, &mut context)?);
 
@@ -423,6 +425,7 @@ fn main() -> Result<(), Error> {
                     }
                     let path = info.file.path.clone();
                     if let Some(r) = Reader::new(context.fb.rect(), *info, &tx, &mut context) {
+                        plato_core::reader_hub::ui::opened(&mut context, &path);
                         let mut next_view = Box::new(r) as Box<dyn View>;
                         transfer_notifications(view.as_mut(), next_view.as_mut(), &mut rq, &mut context);
                         history.push(view as Box<dyn View>);
@@ -476,6 +479,7 @@ fn main() -> Result<(), Error> {
                     view = next_view;
                 },
                 Event::Back => {
+                    let leaving_reader = view.is::<Reader>();
                     if let Some(v) = history.pop() {
                         view = v;
                         if view.is::<Home>() {
@@ -487,6 +491,9 @@ fn main() -> Result<(), Error> {
                             }
                         }
                         view.handle_event(&Event::Reseed, &tx, &mut bus, &mut rq, &mut context);
+                        if leaving_reader {
+                            plato_core::reader_hub::ui::reader_closed(&mut context);
+                        }
                     }
                 },
                 Event::TogglePresetMenu(rect, index) => {
@@ -585,6 +592,7 @@ fn main() -> Result<(), Error> {
                     view.children_mut().push(Box::new(notif) as Box<dyn View>);
                 },
                 Event::Device(DeviceEvent::NetUp) |
+                Event::ReaderHub(..) |
                 Event::CheckFetcher(..) |
                 Event::FetcherAddDocument(..) |
                 Event::FetcherRemoveDocument(..) |
