@@ -12,6 +12,7 @@ pub fn record_local(state: &mut ClientState, docs: &[LocalDoc]) {
             continue;
         };
         let old = d.local.status;
+        let mut unread = false;
         if l.status == LocalStatus::Finished && old != LocalStatus::Finished {
             state.queue.push(update(d, &l.id, Kind::MarkRead, None));
         } else if (old == LocalStatus::Finished && l.status != LocalStatus::Finished)
@@ -23,10 +24,16 @@ pub fn record_local(state: &mut ClientState, docs: &[LocalDoc]) {
             // The server records the unread as the position's last write.
             d.last_write_id = u.id.clone();
             d.pending_cycle_token = Some(token);
-            d.local.position = None;
             state.queue.push(u);
+            unread = true;
         }
-        if l.status != LocalStatus::New && l.position.is_some() && l.position != d.local.position {
+        // The unread restarts the server's position from the start, where Plato restarts too
+        // (`plato::rewind_if_finished`): Plato's offset is the cycle's start, not a move.
+        if !unread
+            && l.status != LocalStatus::New
+            && l.position.is_some()
+            && l.position != d.local.position
+        {
             let mut u = update(d, &l.id, Kind::SetPosition, l.position.clone());
             let unsent = state.queue.iter_mut().find(|q| {
                 q.document_id == l.id
@@ -118,6 +125,21 @@ mod tests {
         assert_eq!(set.kind, Kind::SetPosition);
         assert_eq!(set.cycle, None);
         assert_eq!(set.cycle_token.as_ref(), Some(&token));
+    }
+
+    #[test]
+    fn reading_a_finished_document_restarts_without_a_stale_position() {
+        let mut s = reading();
+        record_local(&mut s, &local(LocalStatus::Finished, None));
+        record_local(&mut s, &local(LocalStatus::Reading, Some(0.0)));
+        let kinds: Vec<Kind> = s.queue.iter().map(|u| u.kind.clone()).collect();
+        assert_eq!(kinds, vec![Kind::MarkRead, Kind::MarkUnread]);
+        assert_eq!(s.docs["d"].local.position, Some(pos(0.0)));
+        record_local(&mut s, &local(LocalStatus::Reading, Some(0.0)));
+        assert_eq!(s.queue.len(), 2);
+        record_local(&mut s, &local(LocalStatus::Reading, Some(0.2)));
+        assert_eq!(s.queue[2].kind, Kind::SetPosition);
+        assert!(s.queue[2].cycle_token.is_some());
     }
 
     #[test]

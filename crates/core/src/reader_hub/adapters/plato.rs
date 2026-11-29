@@ -133,6 +133,16 @@ pub fn apply(lib: &mut Library, plan: &NativePlan, manifest: &Reply, open: Optio
     lib.set_virtual_dirs(Some(virtual_dirs(manifest)));
 }
 
+/// A reader-hub document leaving Finished restarts from the beginning, as its new reading
+/// cycle does on the server.
+pub fn rewind_if_finished(lib: &mut Library, path: &Path) {
+    let Some(fp) = lib.paths.get(path).copied() else { return };
+    let info = lib.db.get_mut(&fp).filter(|info| is_ours(info));
+    if let Some(r) = info.and_then(|info| info.reader.as_mut()).filter(|r| r.finished) {
+        r.current_page = 0;
+    }
+}
+
 /// Sets the status of the manifest's document `id`, if the library holds it.
 pub fn set_status(lib: &mut Library, manifest: &Reply, id: &str, status: LocalStatus) {
     let Some(d) = manifest.documents.iter().find(|d| d.id == id) else { return };
@@ -249,6 +259,27 @@ mod tests {
         assert_eq!((d1.finished, d1.current_page), (false, 0));
         assert!(entry(&lib, "d2-v2.epub").is_some());
         assert!(entry(&lib, "d2-old.epub").is_none());
+    }
+
+    #[test]
+    fn finished_document_rewinds() {
+        let (_home, mut lib) = library("rewind");
+        for (n, name) in ["d1-v1.epub", "d2-v2.epub", "book.epub"].iter().enumerate() {
+            copy(&lib, name, n as u64);
+            let mut info = Info::default();
+            info.identifier = name.split('-').next().unwrap().into();
+            info.file.path = name.into();
+            info.reader = Some(ReaderInfo { current_page: 900, finished: *name != "d2-v2.epub", ..Default::default() });
+            lib.add_document(info);
+        }
+        for name in ["d1-v1.epub", "d2-v2.epub", "book.epub"] {
+            rewind_if_finished(&mut lib, Path::new(name));
+        }
+        let page = |name| entry(&lib, name).unwrap().reader.as_ref().unwrap().current_page;
+        assert_eq!(page("d1-v1.epub"), 0);
+        // Not finished, or not a reader-hub document: untouched.
+        assert_eq!(page("d2-v2.epub"), 900);
+        assert_eq!(page("book.epub"), 900);
     }
 
     /// Plato fingerprints a file by its size and mtime: makes each copy distinct.

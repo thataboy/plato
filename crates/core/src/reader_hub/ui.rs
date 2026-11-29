@@ -7,7 +7,7 @@ use super::domain::types::Reply;
 use super::worker::{self, Command, Notice, StatusLine};
 use crate::context::Context;
 use crate::library::Library;
-use crate::metadata::SortMethod;
+use crate::metadata::{SimpleStatus, SortMethod};
 use crate::settings::{LibraryMode, LibrarySettings, Settings};
 use crate::view::Event;
 use std::fs;
@@ -115,6 +115,13 @@ pub fn reader_closed(context: &mut Context) {
         s.open.lock().unwrap().take();
     }
     sync(context);
+}
+
+/// Before "Mark As": a reader-hub document leaving Finished restarts from the beginning.
+pub fn setting_status(context: &mut Context, path: &Path, status: SimpleStatus) {
+    if status != SimpleStatus::Finished && is_active(context) {
+        plato::rewind_if_finished(&mut context.library, path);
+    }
 }
 
 /// The device is about to sleep: record the open document's state, without syncing.
