@@ -9,6 +9,7 @@ if [ ! -e Settings.toml ]; then
 		"$(realpath "${1:-.}")" > Settings.toml
 fi
 cargo build -q -p emulator
+rm -f "$PLATO_CONTROL_SOCKET" # a stale one would end the wait below at once
 PRODUCT="${PRODUCT:-storm}" MODEL_NUMBER="${MODEL_NUMBER:-384}" SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-offscreen}" \
 	nohup target/debug/plato-emulator > target/emu.log 2>&1 &
 echo $! > target/emu.pid

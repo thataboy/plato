@@ -8,6 +8,9 @@
 //! - `swipe X1 Y1 X2 Y2 [MS]` (default 300 ms)
 //! - `button forward|backward|power|light|home [MS]` (press then release)
 //! - `shot PATH` (saves the framebuffer as PNG)
+//! - `state` (one JSON line, read-only: `view` is `home`, `reader` or `other`; `status` is the
+//!   reader-hub status line or null; home adds `titles` (current directory) and `dirs` (the
+//!   library's top directories); reader adds `path`, `page` and `pages`)
 //!
 //! Coordinates are framebuffer pixels.
 
@@ -19,12 +22,46 @@ use std::time::{Duration, Instant};
 use plato_core::input::{DeviceEvent, FingerStatus, ButtonCode, ButtonStatus};
 use plato_core::geom::Point;
 use plato_core::pt;
+use plato_core::context::Context;
+use plato_core::view::View;
+use plato_core::view::home::Home;
+use plato_core::view::reader::Reader;
+use serde_json::json;
 
-/// A screenshot request: the path to write and where to send the outcome.
-pub type ShotRequest = (String, Sender<Result<(), String>>);
+/// What only the main loop can answer.
+pub enum Query {
+    Shot(String),
+    State,
+}
 
-pub fn start(path: &str, ty: Sender<DeviceEvent>) -> Receiver<ShotRequest> {
-    let (shot_tx, shot_rx) = mpsc::channel();
+/// A query and where to send its reply detail.
+pub type Request = (Query, Sender<Result<String, String>>);
+
+/// Answers a query on the main loop.
+pub fn answer(query: Query, view: &dyn View, context: &mut Context) -> Result<String, String> {
+    match query {
+        Query::Shot(path) => context.fb.save(&path).map(|_| path).map_err(|e| e.to_string()),
+        Query::State => Ok(state(view, context).to_string()),
+    }
+}
+
+fn state(view: &dyn View, context: &Context) -> serde_json::Value {
+    let status = plato_core::reader_hub::ui::status_text(context);
+    if let Some(home) = view.downcast_ref::<Home>() {
+        let titles: Vec<_> = home.visible_books().iter().map(|i| &i.title).collect();
+        let (_, dirs) = context.library.list(&context.library.home, None, true);
+        let dirs: Vec<_> = dirs.iter().filter_map(|d| d.file_name()).map(|d| d.to_string_lossy()).collect();
+        json!({"view": "home", "status": status, "titles": titles, "dirs": dirs})
+    } else if let Some(reader) = view.downcast_ref::<Reader>() {
+        let (path, page, pages) = reader.location();
+        json!({"view": "reader", "status": status, "path": path, "page": page, "pages": pages})
+    } else {
+        json!({"view": "other", "status": status})
+    }
+}
+
+pub fn start(path: &str, ty: Sender<DeviceEvent>) -> Receiver<Request> {
+    let (queries, shot_rx) = mpsc::channel();
     let _ = std::fs::remove_file(path);
     let listener = UnixListener::bind(path).expect("can't bind the control socket");
     println!("Control socket listening on {}.", path);
@@ -32,20 +69,20 @@ pub fn start(path: &str, ty: Sender<DeviceEvent>) -> Receiver<ShotRequest> {
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let ty = ty.clone();
-            let shot_tx = shot_tx.clone();
-            thread::spawn(move || serve(stream, ty, shot_tx, start));
+            let queries = queries.clone();
+            thread::spawn(move || serve(stream, ty, queries, start));
         }
     });
     shot_rx
 }
 
-fn serve(stream: UnixStream, ty: Sender<DeviceEvent>, shot_tx: Sender<ShotRequest>, start: Instant) {
+fn serve(stream: UnixStream, ty: Sender<DeviceEvent>, queries: Sender<Request>, start: Instant) {
     let mut out = match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
     };
     for line in BufReader::new(stream).lines().map_while(Result::ok) {
-        let reply = match run(&line, &ty, &shot_tx, start) {
+        let reply = match run(&line, &ty, &queries, start) {
             Ok(detail) if detail.is_empty() => "ok".to_string(),
             Ok(detail) => format!("ok {}", detail),
             Err(e) => format!("err {}", e),
@@ -56,7 +93,7 @@ fn serve(stream: UnixStream, ty: Sender<DeviceEvent>, shot_tx: Sender<ShotReques
     }
 }
 
-fn run(line: &str, ty: &Sender<DeviceEvent>, shot_tx: &Sender<ShotRequest>, start: Instant) -> Result<String, String> {
+fn run(line: &str, ty: &Sender<DeviceEvent>, queries: &Sender<Request>, start: Instant) -> Result<String, String> {
     let words: Vec<&str> = line.split_whitespace().collect();
     let num = |i: usize| -> Result<i32, String> {
         words.get(i).ok_or(format!("missing argument {}", i))?
@@ -112,11 +149,15 @@ fn run(line: &str, ty: &Sender<DeviceEvent>, shot_tx: &Sender<ShotRequest>, star
         },
         Some("shot") => {
             let path = words.get(1).ok_or("missing path")?.to_string();
-            let (tx, rx) = mpsc::channel();
-            shot_tx.send((path.clone(), tx)).map_err(|e| e.to_string())?;
-            rx.recv_timeout(Duration::from_secs(5)).map_err(|e| e.to_string())??;
-            Ok(path)
+            ask(queries, Query::Shot(path))
         },
+        Some("state") => ask(queries, Query::State),
         other => Err(format!("unknown command {:?}", other)),
     }
+}
+
+fn ask(queries: &Sender<Request>, query: Query) -> Result<String, String> {
+    let (tx, rx) = mpsc::channel();
+    queries.send((query, tx)).map_err(|e| e.to_string())?;
+    rx.recv_timeout(Duration::from_secs(5)).map_err(|e| e.to_string())?
 }
