@@ -130,22 +130,31 @@ pub fn apply_reply(
 
 /// The reader-hub server over HTTP.
 pub struct HttpHub {
-    client: Client,
+    /// None if it could not be built: every call is then Unreachable.
+    client: Option<Client>,
     url: String,
     token: String,
 }
 
 impl HttpHub {
     pub fn new(url: &str, token: &str) -> Self {
+        // ponytail: one 30 s timeout covers downloads too; split it if big files time out.
+        let client = Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .inspect_err(|e| eprintln!("reader-hub: can't build the HTTP client: {e}"))
+            .ok();
         HttpHub {
-            // ponytail: one 30 s timeout covers downloads too; split it if big files time out.
-            client: Client::builder()
-                .timeout(std::time::Duration::from_secs(30))
-                .build()
-                .expect("HTTP client"),
+            client,
             url: url.trim_end_matches('/').to_string(),
             token: token.to_string(),
         }
+    }
+}
+
+impl HttpHub {
+    fn client(&self) -> Result<&Client, HubError> {
+        self.client.as_ref().ok_or(HubError::Unreachable)
     }
 }
 
@@ -162,7 +171,7 @@ fn checked(r: reqwest::Result<Response>) -> Result<Response, HubError> {
 impl Hub for HttpHub {
     fn sync(&self, batch: &Batch) -> Result<Reply, HubError> {
         let r = self
-            .client
+            .client()?
             .post(format!("{}/api/v1/sync", self.url))
             .bearer_auth(&self.token)
             .json(&SyncRequest::from(batch))
@@ -173,7 +182,7 @@ impl Hub for HttpHub {
 
     fn fetch(&self, version: &str, dest: &Path) -> Result<(), HubError> {
         let r = self
-            .client
+            .client()?
             .get(format!("{}/api/v1/files/{}", self.url, version))
             .bearer_auth(&self.token)
             .send();

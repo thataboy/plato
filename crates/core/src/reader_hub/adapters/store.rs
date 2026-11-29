@@ -13,17 +13,24 @@ pub struct JsonFileStore {
 }
 
 impl StateStore for JsonFileStore {
-    /// The default state when the file is missing or unreadable.
+    /// The default state when the file is missing or unreadable; an unreadable file is kept
+    /// aside as `<name>.bad`, not overwritten by the next save.
     fn load(&self) -> ClientState {
         let Ok(bytes) = fs::read(&self.path) else {
             return ClientState::default();
         };
         serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+            let mut bad = self.path.as_os_str().to_owned();
+            bad.push(".bad");
             eprintln!(
-                "reader-hub: ignoring unreadable state file {}: {}",
+                "reader-hub: unreadable state file {} ({}), moved to {}",
                 self.path.display(),
-                e
+                e,
+                bad.to_string_lossy()
             );
+            if let Err(e) = fs::rename(&self.path, &bad) {
+                eprintln!("reader-hub: can't move it: {}", e);
+            }
             ClientState::default()
         })
     }
@@ -79,5 +86,10 @@ mod tests {
 
         fs::write(&store.path, "{\"queue\": [").unwrap();
         assert_eq!(store.load(), ClientState::default());
+        assert!(!store.path.exists());
+        assert_eq!(
+            fs::read_to_string(dir.join(format!("{STATE_FILE}.bad"))).unwrap(),
+            "{\"queue\": ["
+        );
     }
 }

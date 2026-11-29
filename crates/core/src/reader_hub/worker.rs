@@ -518,7 +518,7 @@ mod tests {
         // An applied position reads back exactly, not requantized: nothing to send back.
         fs::copy(ARTICLE, dir.join("d1-v1.epub")).unwrap();
         let server = Position {
-            format: 2,
+            format: 1,
             file: "v1".into(),
             spine: 0,
             fraction: 0.4321,
