@@ -57,8 +57,11 @@ pub fn document_id(lib: &Library, path: &Path) -> Option<String> {
 /// removes unlisted documents and superseded versions, applies the plan's statuses and
 /// positions, shows the manifest's libraries. `open` is left as it is: the reader would
 /// overwrite its state on close, and the sync on close brings it in line.
-// ponytail: a document opened between the worker's adoption and this call misses its plan
-// until the server changes it again; carry the plan over to the close if that bites.
+// ponytail: a document opened after the worker's last read of `open` (just before adopting)
+// and before the UI handles `Applied` (tens to hundreds of ms on a Kobo) has its plan adopted
+// but not applied. At close, record_local then reads Plato's pre-plan state as a gesture: a
+// mark_unread if the server had gone to read, or a set_position overwriting a foreign
+// position. Carry the open document's plan over to its close if that bites.
 pub fn apply(lib: &mut Library, plan: &NativePlan, manifest: &Reply, open: Option<&str>) {
     let ours: Vec<(String, PathBuf, Option<ReaderInfo>)> = lib
         .db
