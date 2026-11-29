@@ -32,6 +32,15 @@ pub struct Library {
     pub sort_method: SortMethod,
     pub reverse_order: bool,
     pub show_hidden: bool,
+    virtual_dirs: Option<VirtualDirs>,
+}
+
+/// Server-defined libraries shown as directories under `home`, over files stored flat.
+/// Only honoured in database mode; filesystem mode lists the disk as usual.
+#[derive(Debug, Clone, Default)]
+pub struct VirtualDirs {
+    /// (library name, relative paths of its documents in rank order), in display order.
+    pub order: Vec<(String, Vec<PathBuf>)>,
 }
 
 impl Library {
@@ -120,7 +129,44 @@ impl Library {
             sort_method,
             reverse_order: sort_method.reverse_order(),
             show_hidden: false,
+            virtual_dirs: None,
         })
+    }
+
+    pub fn set_virtual_dirs(&mut self, dirs: Option<VirtualDirs>) {
+        self.virtual_dirs = dirs;
+    }
+
+    /// `list` with virtual directories: `home` holds one directory per library and every
+    /// document once (first library, then rank); `home/<name>` holds that library's documents
+    /// in rank order. Nothing else exists.
+    fn list_virtual(&self, vd: &VirtualDirs, prefix: &Path, query: Option<&BookQuery>, skip_files: bool) -> (Vec<Info>, BTreeSet<PathBuf>) {
+        let relat = prefix.strip_prefix(&self.home).unwrap_or(prefix);
+        let (mut dirs, mut files) = (BTreeSet::new(), Vec::new());
+        let at_home = relat.as_os_str().is_empty();
+        if at_home {
+            dirs.extend(vd.order.iter().map(|(name, _)| prefix.join(name)));
+        }
+        if skip_files {
+            return (files, dirs);
+        }
+        let mut seen = FxHashSet::default();
+        for (name, paths) in &vd.order {
+            if !at_home && relat != Path::new(name) {
+                continue;
+            }
+            for path in paths {
+                if !seen.insert(path) {
+                    continue;
+                }
+                if let Some(info) = self.paths.get(path).and_then(|fp| self.db.get(fp)) {
+                    if query.map_or(true, |q| q.is_match(info)) {
+                        files.push(info.clone());
+                    }
+                }
+            }
+        }
+        (files, dirs)
     }
 
     /// Get the current metadata for a previously opened book.
@@ -150,6 +196,9 @@ impl Library {
 
         match self.mode {
             LibraryMode::Database => {
+                if let Some(vd) = &self.virtual_dirs {
+                    return self.list_virtual(vd, prefix.as_ref(), query, skip_files);
+                }
                 let relat_prefix = prefix.as_ref().strip_prefix(&self.home)
                                          .unwrap_or_else(|_| prefix.as_ref());
                 for (_, info) in self.db.iter() {
@@ -866,5 +915,71 @@ impl Library {
         self.home
             .join(THUMBNAIL_PREVIEWS_DIRNAME)
             .join(format!("{}.png", fp))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn library(names: &[&str]) -> Library {
+        let home = std::env::temp_dir().join(format!("plato-lib-{}-{}", std::process::id(), names.join("-")));
+        let mut lib = Library::new(&home, LibraryMode::Database).unwrap();
+        for (i, name) in names.iter().enumerate() {
+            let fp = Fp::from_str(&format!("{:016X}", i + 1)).unwrap();
+            let mut info = Info::default();
+            info.file.path = PathBuf::from(name);
+            lib.paths.insert(info.file.path.clone(), fp);
+            lib.db.insert(fp, info);
+        }
+        lib
+    }
+
+    fn vd(entries: &[(&str, &[&str])]) -> VirtualDirs {
+        VirtualDirs {
+            order: entries.iter()
+                .map(|(n, ps)| (n.to_string(), ps.iter().map(PathBuf::from).collect()))
+                .collect(),
+        }
+    }
+
+    fn names(files: &[Info]) -> Vec<String> {
+        files.iter().map(|i| i.file.path.to_string_lossy().into_owned()).collect()
+    }
+
+    #[test]
+    fn virtual_dirs_list_libraries_as_directories() {
+        let mut lib = library(&["a", "b", "c"]);
+        lib.set_virtual_dirs(Some(vd(&[("Readeck", &["a"]), ("Other", &["b"])])));
+        let (_, dirs) = lib.list(&lib.home, None, true);
+        let expected: BTreeSet<PathBuf> = ["Readeck", "Other"].iter().map(|n| lib.home.join(n)).collect();
+        assert_eq!(dirs, expected);
+    }
+
+    #[test]
+    fn virtual_dir_lists_its_documents_in_rank_order() {
+        let mut lib = library(&["a", "b", "c"]);
+        lib.set_virtual_dirs(Some(vd(&[("Readeck", &["c", "a", "b"])])));
+        let (files, dirs) = lib.list(lib.home.join("Readeck"), None, false);
+        assert_eq!(names(&files), ["c", "a", "b"]);
+        assert!(dirs.is_empty());
+    }
+
+    #[test]
+    fn document_in_two_libraries_is_listed_once_at_home() {
+        let mut lib = library(&["a", "b", "c"]);
+        lib.set_virtual_dirs(Some(vd(&[("X", &["b", "a"]), ("Y", &["c", "a"])])));
+        let (files, _) = lib.list(&lib.home, None, false);
+        assert_eq!(names(&files), ["b", "a", "c"]);
+    }
+
+    #[test]
+    fn without_virtual_dirs_listing_is_unchanged() {
+        let mut lib = library(&["a", "b", "c"]);
+        lib.set_virtual_dirs(Some(vd(&[("X", &["a"])])));
+        lib.set_virtual_dirs(None);
+        let (files, dirs) = lib.list(&lib.home, None, false);
+        assert_eq!(files.len(), 3);
+        assert!(dirs.is_empty());
     }
 }

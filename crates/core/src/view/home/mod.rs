@@ -869,6 +869,9 @@ impl Home {
                                EntryKind::RadioButton("File Path".to_string(),
                                                       EntryId::Sort(SortMethod::FilePath),
                                                       self.sort_method == SortMethod::FilePath),
+                               EntryKind::RadioButton("Rank".to_string(),
+                                                      EntryId::Sort(SortMethod::Rank),
+                                                      self.sort_method == SortMethod::Rank),
                                EntryKind::Separator,
                                EntryKind::CheckBox("Reverse Order".to_string(),
                                                    EntryId::ReverseOrder, self.reverse_order)];
