@@ -163,6 +163,7 @@ pub fn on_notice(context: &mut Context, notice: &Notice) -> bool {
             let positions = s.positions.get_mut();
             if active {
                 plato::apply(&mut context.library, plan, manifest, open, positions);
+                context.library.flush();
                 return true;
             }
             match Library::new(&s.library_path, LibraryMode::Database) {
