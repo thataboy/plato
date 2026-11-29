@@ -612,6 +612,8 @@ pub enum SortMethod {
     Kind,
     FileName,
     FilePath,
+    /// Keep the order given by the library (server rank).
+    Rank,
 }
 
 impl SortMethod {
@@ -619,7 +621,8 @@ impl SortMethod {
         !matches!(self,
                   SortMethod::Author | SortMethod::Title |
                   SortMethod::Series | SortMethod::Kind |
-                  SortMethod::FileName | SortMethod::FilePath)
+                  SortMethod::FileName | SortMethod::FilePath |
+                  SortMethod::Rank)
     }
 
     pub fn is_status_related(self) -> bool {
@@ -643,6 +646,7 @@ impl SortMethod {
             SortMethod::Pages => "Pages Count",
             SortMethod::FileName => "File Name",
             SortMethod::FilePath => "File Path",
+            SortMethod::Rank => "Rank",
         }
     }
 
@@ -677,6 +681,7 @@ pub fn sorter(sort_method: SortMethod) -> fn(&Info, &Info) -> Ordering {
         SortMethod::Pages => sort_pages,
         SortMethod::FileName => sort_filename,
         SortMethod::FilePath => sort_filepath,
+        SortMethod::Rank => |_, _| Ordering::Equal,
     }
 }
 

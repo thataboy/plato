@@ -159,10 +159,18 @@ impl EpubDocument {
         None
     }
 
-    fn vertebra_coordinates(&self, offset: usize) -> Option<(usize, usize)> {
+    pub(crate) fn vertebra_coordinates(&self, offset: usize) -> Option<(usize, usize)> {
         self.vertebra_coordinates_with(|_, end_offset| {
             offset < end_offset
         })
+    }
+
+    /// The start offset and XHTML source of spine document `index`.
+    pub(crate) fn spine_source(&mut self, index: usize) -> Option<(usize, String)> {
+        let path = &self.spine.get(index)?.path;
+        let mut text = String::new();
+        self.archive.by_name(path).ok()?.read_to_string(&mut text).ok()?;
+        Some((self.offset(index), text))
     }
 
     fn vertebra_coordinates_from_name(&self, name: &str) -> Option<(usize, usize)> {

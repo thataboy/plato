@@ -4,7 +4,7 @@
 
 **Goal:** Plato (thataboy's fork) shows reader-hub's libraries, syncs reading state and files in the background without ever blocking the screen, and installs on the Kobo as "Reader hub".
 
-**Architecture:** A `reader_hub` module in `plato-core` holds the protocol logic as pure, unit-tested code (wire types, client state, queue, reply adoption, position conversion) plus a sync worker thread doing HTTP and downloads. The UI side touches existing code minimally: `Library::list` gains virtual directories (the reader-hub libraries), a no-op `Rank` sort keeps the server order, and the app/emulator event loops route `Event::ReaderHub(..)` between the worker and the home view (status line, menu entry, triggers). Local gestures are not intercepted one by one: at each trigger, the client diffs Plato's reading states against what it last recorded and queues the corresponding updates.
+**Architecture:** A `reader_hub` module in `plato-core`, split like reader-hub's Go service (Task 3b): `domain/` holds the pure rules (types, queue, reply adoption) and declares ports (`Hub`, `StateStore`); `adapters/` implements them (server JSON + HTTP client, state file, EPUB position conversion, Plato library glue); `worker.rs` is the application service running the sync on its own thread. The UI side touches existing code minimally: `Library::list` gains virtual directories (the reader-hub libraries), a no-op `Rank` sort keeps the server order, and the app/emulator event loops route `Event::ReaderHub(..)` between the worker and the home view (status line, menu entry, triggers). Local gestures are not intercepted one by one: at each trigger, the client diffs Plato's reading states against what it last recorded and queues the corresponding updates.
 
 **Tech Stack:** Rust (workspace crates `plato-core`, `plato`, `emulator`), serde/serde_json, reqwest blocking + rustls (already dependencies of `plato-core`), the emulator's control socket (`tools/emu`, PR #1) for UI checks.
 
@@ -128,6 +128,32 @@
 - [ ] **Step 4: Run** → PASS.
 - [ ] **Step 5: Commit** `feat(reader-hub): convert Plato offsets to protocol positions`, branch `rh-3-position`, draft PR against `rh-2-sync`.
 
+### Task 3b: Split reader_hub into domain and adapters *(Gabriel's request)*
+
+Pure restructuring: no behaviour change, every existing test keeps passing (moved with its code). Same concepts as reader-hub's Go layout (domain declares ports, adapters implement them, adapters don't import each other), expressed idiomatically in Rust. Upstream Plato files are not restructured.
+
+**Files:**
+- Create: `crates/core/src/reader_hub/domain/{mod.rs,types.rs,queue.rs,adopt.rs,ports.rs}`, `crates/core/src/reader_hub/adapters/{mod.rs,wire.rs,store.rs,epub.rs}`
+- Delete (content moved): `crates/core/src/reader_hub/{wire.rs,state.rs,sync.rs,position.rs}`
+- Modify: `crates/core/src/reader_hub/mod.rs`, `crates/core/src/settings/mod.rs` only if an import path changes
+
+**Interfaces:**
+- `domain::types`: the domain's own types — `Position`, `Update` + `Kind`, `CycleRef`-like fields as today, `ServerState` (today `wire::State`), `ServerDoc` (today `wire::Document`), `LibraryDef`, `Reply` (today `wire::Manifest`, minus the `complete`/`count` envelope, which is a wire concern), `ClientState`, `DocState`, `LocalSnapshot`, `LocalStatus`, `SyncOutcome`, `SyncResult`, `LocalDoc`, `Plan`, `Batch` (today `SyncRequest`). `serde` derives are allowed on types persisted in the client state file (our own format), not to mirror the server's JSON.
+- `domain::queue`: `record_local`, `take_batch(state, held) -> Batch`.
+- `domain::adopt`: `adopt(state, sent, reply: Reply, held, open) -> Plan`. `apply_reply` moves to the adapter side (it parses then adopts): it becomes `adapters::wire::apply_reply` or is replaced by the worker calling `wire::parse_reply` then `domain::adopt`; keep the `truncated_reply_changes_nothing` guarantee and its test wherever the parse+adopt sequence lives.
+- `domain::ports`:
+  - `pub trait Hub { fn sync(&self, batch: &Batch) -> Result<Reply, HubError>; fn fetch(&self, version: &str, dest: &Path) -> Result<(), HubError>; }` with `pub enum HubError { Unreachable, Unauthorized, Incomplete }`
+  - `pub trait StateStore { fn load(&self) -> ClientState; fn save(&self, state: &ClientState) -> io::Result<()>; }`
+- `adapters::wire`: the server-JSON structs (today's `wire.rs` types, kept as the exact mirror of reader-hub's `wire.go`), `parse_reply(body) -> Result<Reply, ReplyError>` (still rejecting `!complete` and count mismatch), conversions domain ↔ wire. The HTTP client implementing `Hub` arrives in Task 5 in this file.
+- `adapters::store`: `JsonFileStore { path }` implementing `StateStore` with today's atomic synced write and warning on unreadable file; `STATE_FILE`.
+- `adapters::epub`: today's `position.rs` (`to_protocol`, `to_native`) unchanged, now returning `domain::types::Position`.
+- `domain` never imports `adapters`, Plato's `document`/`view`/`library`, `reqwest` or `serde_json`; adapters don't import each other.
+
+- [ ] **Step 1:** Move the code and tests into the new layout; introduce the domain types and the wire↔domain conversions; add `ports.rs`.
+- [ ] **Step 2:** Add one test `wire_round_trips_through_domain`: fixture manifest → `parse_reply` → `Reply` keeps documents, ranks, tokens and states; a domain `Batch` with one update of each kind serializes exactly as before (compare to the JSON the old `update_serializes_like_wire_go` test asserted).
+- [ ] **Step 3:** Run `cargo test -p plato-core reader_hub` (same test count + the new one, all passing), full `cargo test -p plato-core`, `cargo build -p emulator -p plato`; `grep -rn "adapters\|serde_json\|reqwest\|crate::document\|crate::library" crates/core/src/reader_hub/domain` returns nothing.
+- [ ] **Step 4:** Commit `refactor(reader-hub): split into domain and adapters`, branch `rh-3b-layout`, draft PR against `rh-3-position`.
+
 ### Task 4: Virtual directories and rank order in the library
 
 **Files:**
@@ -150,23 +176,54 @@
 
 **Files:**
 - Create: `crates/core/src/reader_hub/worker.rs`
+- Modify: `crates/core/src/reader_hub/adapters/wire.rs` (HTTP client `HttpHub` implementing `domain::ports::Hub`)
 
 **Interfaces:**
-- Consumes: Tasks 1–2 (`ClientState`, `take_batch`, `apply_reply`, `Plan`).
+- Consumes: Task 3b layout (`domain::{queue, adopt, ports::{Hub, StateStore}}`, `adapters::{wire, store}`); the worker depends on the ports only, `spawn` builds the real adapters.
+- Ruling carried from Task 2: the worker never runs `record_local` between `take_batch` and the adoption of that batch's reply; `Snapshot` commands received during a sync are buffered and applied after it.
 - Produces:
   - `pub enum Command { Sync, NetUp, Snapshot(Vec<LocalDoc>), SetOpen(Option<String>) }`
   - `pub enum Notice { Status(StatusLine), WantWifi(bool), Applied(Plan, Manifest) }`, `pub enum StatusLine { Syncing, SyncedAt(String /*"19 h 26"*/), Offline(usize), Unreachable, Unauthorized }` with `impl Display` giving the French strings of the Global Constraints.
   - `pub fn spawn(settings: ReaderHubSettings, online: bool, notices: impl Fn(Notice) + Send + 'static) -> Sender<Command>`: one thread; `Snapshot` runs `record_local` and saves state; `Sync` (coalesced: a `Sync` received while syncing schedules exactly one more pass): if not online, emit `WantWifi(true)` and wait for `NetUp` up to `WIFI_WAIT = 45 s`, else `Status(Offline(queue.len()))`; POST the batch (timeout 30 s); 401/403 → `Unauthorized`; other failure or `ReplyError` → `Unreachable`, state untouched; success → `apply_reply`, save state, download each `plan.download` to `<file>.part` then rename to the flat name (Global Constraints), skip failures (refetched next time), emit `Applied(plan, manifest)` then `Status(SyncedAt(..))`; emit `WantWifi(false)` at the end if it asked for Wi-Fi.
-- [ ] **Step 1: Write the failing tests** with a `std::net::TcpListener` fake server in the test module (no new dev-dependency): `worker_posts_queue_and_applies_reply` (fake returns the Task 1 fixture; queue emptied, `Applied` received, files written), `worker_keeps_queue_on_truncated_body`, `worker_reports_unauthorized_on_401`, `worker_gives_up_without_network` (online false, no `NetUp` within a test-shortened wait → `Offline(n)`, `WantWifi(true)` then `WantWifi(false)`; make the wait a parameter of an internal `spawn_with(settings, online, wifi_wait, notices)`), `interrupted_download_is_refetched` (fake closes mid-body → no final file, `.part` removed or ignored, next sync downloads it), `syncs_coalesce`.
+- [ ] **Step 1: Write the failing tests.** Worker tests use an in-memory fake `Hub` and `StateStore` (no network); `HttpHub` gets its own tests against a `std::net::TcpListener` fake server (no new dev-dependency): 401 → `Unauthorized`, truncated body → `Incomplete`/`Unreachable`, `fetch` cut mid-body → error and no final file. Worker tests: `worker_posts_queue_and_applies_reply` (fake returns the Task 1 fixture; queue emptied, `Applied` received, files written), `worker_keeps_queue_on_truncated_body`, `worker_reports_unauthorized_on_401`, `worker_gives_up_without_network` (online false, no `NetUp` within a test-shortened wait → `Offline(n)`, `WantWifi(true)` then `WantWifi(false)`; make the wait a parameter of an internal `spawn_with(settings, online, wifi_wait, notices)`), `interrupted_download_is_refetched` (fake closes mid-body → no final file, `.part` removed or ignored, next sync downloads it), `syncs_coalesce`, `snapshot_during_sync_is_applied_after`.
 - [ ] **Step 2: Run** `cargo test -p plato-core reader_hub::worker` → FAIL.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run** → PASS.
 - [ ] **Step 5: Commit** `feat(reader-hub): background sync worker`, branch `rh-5-worker`, draft PR against `rh-4-library`.
 
+### Task 5b: Local stack in reader-hub — real Readeck and reader-hub — and the client's integration tests *(Gabriel's request; run by hand, not in CI)*
+
+The stack (sources + hub) is reader-hub's development environment and lives in the reader-hub repository, so that BookOrbit and Miniflux join it with their adapters later and the X4 client reuses it. Each client keeps its own driver and scenarios and only needs to start the stack and read its `env` file. A dedicated cross-device e2e repository can come later if scenarios span several clients.
+
+**Files (reader-hub repo, `~/Projects/github.com/Crocmagnon/reader-hub`, its own worktree via `git wt-add`, branch `dev-stack`, draft PR against its `main`):**
+- Create: `dev/stack/up.sh`, `dev/stack/down.sh`, `dev/stack/readeck.toml.tmpl`, `dev/stack/articles/` (three small static HTML articles written for the test: title, author meta, a few paragraphs, one image), `dev/stack/stack.py` (helpers: Readeck API calls — add bookmark, archive, set progress, get bookmark —, waiting, reading `env`; usable as a library and as a CLI `dev/stack/stack.py readeck archive <id>`…), `dev/stack/README.md`
+- Modify: `.gitignore` (`/dev/stack/.cache/`, `/dev/stack/run/`), `README.md` (one line pointing at `dev/stack/README.md`), `CLAUDE.md` (the same pointer)
+
+**Files (this repo):**
+- Create: `crates/core/tests/reader_hub_integration.rs`
+
+**Interfaces:**
+- `dev/stack/up.sh` (in reader-hub):
+  - Readeck: a pinned release binary (latest stable from codeberg.org/readeck/readeck releases, version in a variable at the top), downloaded once into `dev/stack/.cache/` and checksum-verified; started with a config from the template (data dir under `dev/stack/run/`, a free local port, `[extractor] denied_ips = []` so it can fetch local pages); `readeck user` creates a user; an API token is obtained through Readeck's API; the articles are served by `python3 -m http.server` on another local port and added as bookmarks through Readeck's API; wait until they are loaded.
+  - reader-hub: built with `go build ./cmd/reader-hub` from the repository's current working tree; config under `dev/stack/run/` (one user, Readeck source with the token, one library `Readeck` status `not_read`, the shortest poll interval the config accepts); `serve` on a free port; wait for the first import; `device-add --user … --name dev --client kobo` → token.
+  - Writes `dev/stack/run/env` (shell-sourceable `KEY=value` lines: `READER_HUB_URL`, `READER_HUB_TOKEN`, `READECK_URL`, `READECK_TOKEN`, `ARTICLES_URL`, PIDs) and prints the `[reader-hub]` section for a client's `Settings.toml`. Refuses to start twice; `down.sh` stops everything and removes `run/`.
+  - Sources are added to the stack one block per source, so BookOrbit and Miniflux slot in later.
+- `reader_hub_integration.rs` (this repo): every test `#[ignore]`; reads the env file at `$READER_HUB_DIR/dev/stack/run/env` (`READER_HUB_DIR` defaults to `~/Projects/github.com/Crocmagnon/reader-hub`), skipping with a message when absent; drives Readeck through its API directly (small helper in the test, or by shelling out to `stack.py`); uses the real `HttpHub`, `JsonFileStore` and domain functions, with bounded waits where reader-hub's poll cycle must run:
+  - `first_sync_downloads_the_library`: 3 documents, 3 files fetched, sizes match `file_size`.
+  - `finishing_archives_in_readeck`: record a doc `Finished`, sync → within the bound Readeck shows the bookmark archived, and a later sync no longer lists it.
+  - `readeck_progress_reaches_the_device`: set `read_progress = 60` in Readeck → a later sync yields an `apply_position` with fraction ≈ 0.6, `approximate: true`.
+  - `archived_in_readeck_is_deleted`: archive a bookmark in Readeck → a later sync yields `delete` containing it.
+  - `position_reaches_readeck`: record `Reading` at fraction 0.5 → Readeck's `read_progress` becomes 50 within the bound.
+
+- [ ] **Step 1 (reader-hub):** Write the stack; `dev/stack/up.sh` then `down.sh` run cleanly twice in a row; `mise run lint` and `mise run test` still pass; commit, push, draft PR (French title and body).
+- [ ] **Step 2 (this repo):** Write the ignored tests.
+- [ ] **Step 3:** `$READER_HUB_DIR/dev/stack/up.sh && cargo test -p plato-core --test reader_hub_integration -- --ignored --test-threads=1; $READER_HUB_DIR/dev/stack/down.sh` → 5 passed (with `READER_HUB_DIR` pointing at the `dev-stack` worktree); plain `cargo test -p plato-core` → ignored tests skipped, the rest passes.
+- [ ] **Step 4:** Commit `test(reader-hub): integration tests against the local stack`, branch `rh-5b-stack`, draft PR against `rh-5-worker`, linking the reader-hub PR.
+
 ### Task 6: Wiring into Plato (app, emulator, home view)
 
 **Files:**
-- Create: `crates/core/src/reader_hub/glue.rs` (conversions between Plato's `Info`/`ReaderInfo` and `LocalDoc`/`Plan`, kept out of upstream files), `tools/fake-hub.py`
+- Create: `crates/core/src/reader_hub/adapters/plato.rs` (conversions between Plato's `Info`/`ReaderInfo` and the domain's `LocalDoc`/`Plan`, kept out of upstream files)
 - Modify: `crates/core/src/view/mod.rs` (`Event::ReaderHub(reader_hub::worker::Notice)`, `EntryId::ReaderHubSync`), `crates/plato/src/app.rs` and `crates/emulator/src/main.rs` (spawn the worker when `settings.reader_hub` is set; triggers; Wi-Fi requests; routing to Home like the existing `Fetcher*` events), `crates/core/src/view/home/mod.rs` (library menu entry, applying `Plan`, status line), `crates/core/src/view/home/library_label.rs` or `bottom_bar.rs` (status text)
 
 **Interfaces:**
@@ -176,14 +233,34 @@
   - Triggers (each sends `Snapshot(local docs)` then `Sync`): Home shown with the reader-hub library selected (startup, library switch, back from reader), a Reader of a reader-hub document closed (after `Reader::quit` synced its info), `SetStatus` on a reader-hub document, the "Synchroniser" entry. `PrepareSuspend` with a reader-hub document open sends `Snapshot` only.
   - `SetOpen(Some(id))` when a Reader opens a reader-hub document, `SetOpen(None)` on close.
   - `WantWifi(b)` → `Event::SetWifi(b)` (app); the emulator treats itself as online. `DeviceEvent::NetUp` → `Command::NetUp`.
-  - `Applied(plan, manifest)` → in Home: for each download, `add_document` with an `Info` built from the manifest (title, author = authors joined or site, `added` from `added_at`, `file.path` = flat name, kind "epub"); `remove` for deletions; `set_status` for `apply_status`; for `apply_position`, convert with `position::to_native` and store it as the reading state's `current_page`; `set_virtual_dirs` from the manifest's libraries and ranks; refresh the shelf.
+  - `Applied(plan, manifest)` → in Home: for each download, `add_document` with an `Info` built from the manifest (title, author = authors joined or site, `added` from `added_at`, `file.path` = flat name, kind "epub"); `remove` for deletions; `set_status` for `apply_status`; for `apply_position`, convert with `adapters::epub::to_native` and store it as the reading state's `current_page`; `set_virtual_dirs` from the manifest's libraries and ranks; refresh the shelf.
   - Status line: when the reader-hub library is selected, the bottom bar's library label shows the latest `StatusLine` instead of "name (N items)"; tapping it still opens `LibraryMenu`, which gains "Synchroniser" first.
-  - `tools/fake-hub.py ROOT [PORT]`: a stdlib HTTP server answering `POST /api/v1/sync` with `ROOT/manifest.json` (logging the request body to stdout) and `GET /api/v1/files/<version>` with `ROOT/files/<version>.epub`; enough for emulator checks.
-- [ ] **Step 1: Write the failing tests** for `glue.rs`: `info_from_manifest_document`, `local_doc_from_reader_info` (None → New, finished → Finished, else Reading with `to_protocol` position).
-- [ ] **Step 2: Run** `cargo test -p plato-core reader_hub::glue` → FAIL.
+- [ ] **Step 1: Write the failing tests** for `adapters/plato.rs`: `info_from_manifest_document`, `local_doc_from_reader_info` (None → New, finished → Finished, else Reading with `adapters::epub::to_protocol` position).
+- [ ] **Step 2: Run** `cargo test -p plato-core reader_hub::adapters::plato` → FAIL.
 - [ ] **Step 3: Implement** the glue and the wiring.
-- [ ] **Step 4: Verify in the emulator** with `tools/fake-hub.py` serving two Readeck fixture EPUBs and `Settings.toml` pointing `[reader-hub]` at it (`url = "http://127.0.0.1:PORT"`): start with `tools/emu-start.sh`, take screenshots with `tools/emu shot` and look at them: (a) the shelf shows the two documents under a "Readeck" directory with the status line "Synchronisé à …"; (b) open one, page forward three times, go back → the fake hub logs a `set_position`; (c) long-press → Mark As → Finished → logs `mark_read`; (d) edit `manifest.json` to drop a document, tap the status line → "Synchroniser" → it disappears; (e) stop the fake hub, sync → "Serveur injoignable", nothing deleted. Attach the screenshots' descriptions to the PR.
+- [ ] **Step 4: Verify in the emulator** against the local stack started by reader-hub's `dev/stack/up.sh` (Task 5b), `Settings.toml` holding the `[reader-hub]` section it prints: start with `tools/emu-start.sh`, take screenshots with `tools/emu shot` and look at them: (a) the shelf shows the two documents under a "Readeck" directory with the status line "Synchronisé à …"; (b) open one, page forward three times, go back → reader-hub's state shows the new position (sync again: the manifest position_write_id is the device's); (c) long-press → Mark As → Finished → Readeck's API shows the bookmark archived; (d) archive a bookmark through Readeck's API, tap the status line → "Synchroniser" → it disappears; (e) stop reader-hub, sync → "Serveur injoignable", nothing deleted. Attach the screenshots' descriptions to the PR.
 - [ ] **Step 5: Commit** `feat(reader-hub): wire sync into Plato`, branch `rh-6-wiring`, draft PR against `rh-5-worker`.
+
+### Task 6b: End-to-end scenarios — Readeck, reader-hub and reader-kobo, all real *(Gabriel's request; run by hand)*
+
+**Files:**
+- Create: `tools/e2e/run.py` (scenarios), `tools/e2e/README.md` (how to run, what each scenario proves)
+- Modify: `crates/emulator/src/control.rs` (one read-only command `state` returning JSON: current view kind — home or reader —, open document path and page, the home view's visible titles, the status-line text), `tools/emu` (pass-through)
+
+**Interfaces:**
+- `tools/e2e/run.py [SCENARIO…]`: starts reader-hub's stack (`$READER_HUB_DIR/dev/stack/up.sh`, current state of that repository), writes a fresh emulator `Settings.toml` with the `[reader-hub]` section and an empty library dir under `target/e2e/`, builds and starts the emulator from the current working tree (`tools/emu-start.sh`), runs the scenarios in order, saves a screenshot after each step under `target/e2e/shots/<scenario>/`, stops everything (unless `--keep`), exits non-zero on the first failed assertion. Assertions use `tools/emu state`, the client's state file and library dir, reader-hub's answers, and Readeck's API — never pixels.
+- Scenarios:
+  - `first_sync`: after start, the status line reads "Synchronisé à …" and the three titles are listed under "Readeck".
+  - `read_then_close`: open the first article, page forward twice, go back → Readeck's `read_progress` for it is > 0 within the bound.
+  - `finish_archives`: open an article, page forward until past the last page → back on the list, Readeck shows it archived, and after the next sync it is no longer listed.
+  - `mark_new_from_menu`: long-press a listed article → Mark As → New → no error, still listed, Readeck `read_progress` 0.
+  - `archived_elsewhere`: archive a bookmark through Readeck's API, tap the status line → "Synchroniser" → it disappears from the list.
+  - `added_elsewhere`: add a fourth local article as a bookmark through Readeck's API, sync → it appears.
+  - `offline`: stop reader-hub, sync → status "Serveur injoignable", nothing removed from the list; restart it, sync → "Synchronisé à …".
+
+- [ ] **Step 1:** Add the `state` control command (with a unit-free smoke check: `tools/emu state` returns valid JSON on the home view) and the scenarios.
+- [ ] **Step 2:** Run `tools/e2e/run.py` → all scenarios pass; look at the screenshots of each scenario and describe them in the PR.
+- [ ] **Step 3:** Commit `test: end-to-end scenarios across Readeck, reader-hub and reader-kobo`, branch `rh-6b-e2e`, draft PR against `rh-6-wiring`.
 
 ### Task 7: Packaging for the Kobo
 
@@ -193,4 +270,4 @@
 
 - [ ] **Step 1:** Add the files above; check `git check-ignore css/epub-user.css` is empty (force-add if the user stylesheet is ignored).
 - [ ] **Step 2:** Cross-build with the koxtoolchain set up in the scratchpad (`/tmp/claude-1000/-home-gaugendre-Projects-github-com/e037cf49-912f-4860-81f6-cbb8ef163c13/scratchpad/tc4`, see `scratchpad/thataboy-build.log` for the exact environment) using `./build.sh` then `./dist.sh`; run the off-device checks (ARM EABI5 hard-float, max GLIBC ≤ 2.18, NEEDED libs present, `.note.ABI-tag` stripped).
-- [ ] **Step 3:** Commit `chore: package reader-kobo for the Kobo`, branch `rh-7-dist`, draft PR against `rh-6-wiring`. The controller installs the dist on the device and asks Gabriel for the device token and an on-device test.
+- [ ] **Step 3:** Commit `chore: package reader-kobo for the Kobo`, branch `rh-7-dist`, draft PR against `rh-6b-e2e`. The controller installs the dist on the device and asks Gabriel for the device token and an on-device test.
