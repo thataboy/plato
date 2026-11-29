@@ -1,5 +1,6 @@
 //! The sync client against reader-hub's local stack (real Readeck and reader-hub, `dev/stack` in
-//! the reader-hub repository). Run by hand, one test at a time:
+//! the reader-hub repository). Run by hand, one test at a time (`--test-threads=1`: the tests
+//! share the stack's single device token and its Readeck):
 //!
 //! ```sh
 //! $READER_HUB_DIR/dev/stack/up.sh
@@ -9,7 +10,9 @@
 //!
 //! `READER_HUB_DIR` defaults to `~/Projects/github.com/Crocmagnon/reader-hub`. Without the stack's
 //! `env` file the tests skip. Each test uses its own device directory and its own bookmarks, and
-//! archives them before it ends, so the library is back to the stack's three articles.
+//! archives them when it passes, so the library is back to the stack's three articles. A failed
+//! test may leave its bookmark in the library: restart the stack (`down.sh`, then `up.sh`) for a
+//! clean one.
 
 use plato_core::reader_hub::domain::types::{LocalDoc, LocalStatus, Plan, Position, Reply};
 use plato_core::reader_hub::worker::{file_name, spawn, Command, Notice, StatusLine};
@@ -25,6 +28,13 @@ use std::time::{Duration, Instant};
 
 /// How long a change may take to cross the stack: reader-hub polls Readeck every 2 seconds.
 const BOUND: Duration = Duration::from_secs(30);
+
+/// The titles of the articles the stack bookmarks at startup (`dev/stack/articles`).
+const SEEDED: [&str; 3] = [
+    "Notes from an Abandoned Orchard",
+    "The Clockmaker's Apprentice",
+    "The Keeper of the Northern Light",
+];
 
 struct Stack {
     dir: PathBuf,
@@ -207,8 +217,12 @@ fn first_sync_downloads_the_library() {
     let Some(stack) = stack() else { return };
     let device = Device::new(&stack, "first");
     let (plan, reply) = device.sync();
-    assert_eq!(reply.documents.len(), 3);
-    assert_eq!(plan.download.len(), 3);
+    // A failed earlier test may have left its bookmark: check the seeded articles, not a count.
+    let titles: Vec<&str> = reply.documents.iter().map(|d| d.title.as_str()).collect();
+    for seeded in SEEDED {
+        assert!(titles.contains(&seeded), "{seeded} missing from {titles:?}");
+    }
+    assert_eq!(plan.download.len(), reply.documents.len());
     for d in &reply.documents {
         let size = fs::metadata(device.dir.join(file_name(&d.id, &d.file)))
             .unwrap()
