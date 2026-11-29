@@ -840,7 +840,7 @@ impl Home {
             if let Some(false) = enable {
                 return;
             }
-            let entries = vec![EntryKind::RadioButton("Date Opened".to_string(),
+            let mut entries = vec![EntryKind::RadioButton("Date Opened".to_string(),
                                                       EntryId::Sort(SortMethod::Opened),
                                                       self.sort_method == SortMethod::Opened),
                                EntryKind::RadioButton("Date Added".to_string(),
@@ -876,12 +876,14 @@ impl Home {
                                EntryKind::RadioButton("File Path".to_string(),
                                                       EntryId::Sort(SortMethod::FilePath),
                                                       self.sort_method == SortMethod::FilePath),
-                               EntryKind::RadioButton("Rank".to_string(),
-                                                      EntryId::Sort(SortMethod::Rank),
-                                                      self.sort_method == SortMethod::Rank),
                                EntryKind::Separator,
                                EntryKind::CheckBox("Reverse Order".to_string(),
                                                    EntryId::ReverseOrder, self.reverse_order)];
+            if reader_hub::is_active(context) {
+                entries.insert(entries.len() - 2, EntryKind::RadioButton("Rank".to_string(),
+                                                                         EntryId::Sort(SortMethod::Rank),
+                                                                         self.sort_method == SortMethod::Rank));
+            }
             let sort_menu = Menu::new(rect, ViewId::SortMenu, MenuKind::DropDown, entries, context);
             rq.add(RenderData::new(sort_menu.id(), *sort_menu.rect(), UpdateMode::Gui));
             self.children.push(Box::new(sort_menu) as Box<dyn View>);
