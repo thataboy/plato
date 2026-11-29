@@ -46,6 +46,7 @@ use plato_core::library::Library;
 use plato_core::font::Fonts;
 use plato_core::rtc::Rtc;
 use plato_core::context::Context;
+use plato_core::reader_hub::{ui as reader_hub, worker::Notice};
 use plato_core::view::translate::Translate;
 use plato_core::view::wikipedia::Wiki;
 
@@ -488,6 +489,7 @@ pub fn run() -> Result<(), Error> {
         process_render_queue(&splash, &mut rq, &mut context, &mut updating);
         wait_for_all(&mut updating, &mut context);
     }
+    reader_hub::start(&mut context, &tx, false);
     let mut view: Box<dyn View> = Box::new(Home::new(context.fb.rect(), &tx, &mut rq, &mut context)?);
     let mut resuming = startup_book.is_some();
     if resuming {
@@ -767,6 +769,7 @@ pub fn run() -> Result<(), Error> {
                         let notif = Notification::new(message,
                                                       &tx, &mut rq, &mut context);
                         context.online = true;
+                        reader_hub::net_up(&context);
                         view.children_mut().push(Box::new(notif) as Box<dyn View>);
                         if view.is::<Home>() || view.is::<Translate>() || view.is::<Wiki>() {
                             view.handle_event(&evt, &tx, &mut bus, &mut rq, &mut context);
@@ -887,6 +890,7 @@ pub fn run() -> Result<(), Error> {
                 wait_for_all(&mut updating, &mut context);
                 let path = Path::new(SETTINGS_PATH);
                 save_toml(&context.settings, path).map_err(|e| eprintln!("Can't save settings: {:#}.", e)).ok();
+                reader_hub::suspending(&context);
                 context.library.flush();
 
                 if context.settings.frontlight {
@@ -1054,6 +1058,7 @@ pub fn run() -> Result<(), Error> {
                         library: context.library.home.clone(),
                         path: path.clone(),
                     });
+                    reader_hub::opened(&mut context, &path);
                     let mut next_view = Box::new(r) as Box<dyn View>;
                     transfer_notifications(view.as_mut(), next_view.as_mut(), &mut rq, &mut context);
                     history.push(HistoryItem {
@@ -1148,6 +1153,7 @@ pub fn run() -> Result<(), Error> {
                 view = next_view;
             },
             Event::Back => {
+                let leaving_reader = view.is::<Reader>();
                 if let Some(item) = history.pop() {
                     view = item.view;
                     if view.is::<Home>() {
@@ -1168,6 +1174,9 @@ pub fn run() -> Result<(), Error> {
                         }
                     }
                     view.handle_event(&Event::Reseed, &tx, &mut bus, &mut rq, &mut context);
+                    if leaving_reader {
+                        reader_hub::reader_closed(&mut context);
+                    }
                 } else if !view.is::<Home>() {
                     break;
                 }
@@ -1275,6 +1284,12 @@ pub fn run() -> Result<(), Error> {
                 let notif = Notification::new(msg, &tx, &mut rq, &mut context);
                 view.children_mut().push(Box::new(notif) as Box<dyn View>);
             },
+            Event::ReaderHub(Notice::WantWifi(enable)) => {
+                if let Some(enable) = reader_hub::want_wifi(&mut context, enable) {
+                    set_wifi(enable, &mut context, voyage_wifi.as_ref());
+                }
+            },
+            Event::ReaderHub(..) |
             Event::CheckFetcher(..) |
             Event::FetcherAddDocument(..) |
             Event::FetcherRemoveDocument(..) |

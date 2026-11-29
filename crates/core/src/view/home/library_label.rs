@@ -14,6 +14,8 @@ pub struct LibraryLabel {
     name: String,
     count: usize,
     filter: bool,
+    /// Shown instead of the name and count.
+    status: Option<String>,
 }
 
 impl LibraryLabel {
@@ -25,6 +27,7 @@ impl LibraryLabel {
             name: name.to_string(),
             count,
             filter,
+            status: None,
         }
     }
 
@@ -47,7 +50,17 @@ impl LibraryLabel {
         }
     }
 
+    pub fn update_status(&mut self, status: Option<String>, rq: &mut RenderQueue) {
+        if self.status != status {
+            self.status = status;
+            rq.add(RenderData::new(self.id, self.rect, UpdateMode::Gui));
+        }
+    }
+
     fn text(&self) -> String {
+        if let Some(status) = &self.status {
+            return status.clone();
+        }
         let subject = if self.filter {
             if self.count != 1 {
                 "matches"

@@ -48,6 +48,7 @@ use crate::unit::scale_by_dpi;
 use crate::color::BLACK;
 use crate::font::Fonts;
 use crate::context::Context;
+use crate::reader_hub::ui as reader_hub;
 
 pub const TRASH_DIRNAME: &str = ".trash";
 
@@ -417,6 +418,7 @@ impl Home {
             let selected_library = context.settings.selected_library;
             let library_settings = &context.settings.libraries[selected_library];
             bottom_bar.update_library_label(&library_settings.name, self.visible_books.len(), filter, rq);
+            bottom_bar.update_status(reader_hub::status_text(context), rq);
             bottom_bar.update_page_label(self.current_page, self.pages_count, rq);
             bottom_bar.update_icons(self.current_page, self.pages_count, rq);
         }
@@ -999,6 +1001,10 @@ impl Home {
 
             let mut entries = vec![EntryKind::SubMenu("Library".to_string(), libraries)];
 
+            if reader_hub::is_active(context) {
+                entries.insert(0, EntryKind::Command("Synchroniser".to_string(), EntryId::ReaderHubSync));
+            }
+
             if !database.is_empty() {
                 entries.push(EntryKind::SubMenu("Database".to_string(), database));
             }
@@ -1218,6 +1224,7 @@ impl Home {
 
         context.library = library;
         context.settings.selected_library = index;
+        reader_hub::library_loaded(context);
 
         if self.sort_method != library_settings.sort_method {
             self.sort_method = library_settings.sort_method;
@@ -1552,6 +1559,22 @@ impl View for Home {
             },
             Event::Select(EntryId::SetStatus(ref path, status)) => {
                 self.set_status(path, status, hub, rq, context);
+                reader_hub::sync(context);
+                true
+            },
+            Event::Select(EntryId::ReaderHubSync) => {
+                reader_hub::sync(context);
+                true
+            },
+            Event::ReaderHub(ref notice) => {
+                if reader_hub::on_notice(context, notice) {
+                    // The manifest may change the libraries: list the directory again.
+                    let dir = mem::take(&mut self.current_directory);
+                    self.sort(false, hub, rq, context);
+                    self.select_directory(&dir, hub, rq, context);
+                } else {
+                    self.update_bottom_bar(rq, context);
+                }
                 true
             },
             Event::Select(EntryId::FirstColumn(first_column)) => {

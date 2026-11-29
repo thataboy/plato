@@ -408,6 +408,7 @@ pub enum Event {
     CloseListSearch,
     OpenSearchHit(usize),
     FetcherAddDocument(u32, Box<Info>),
+    ReaderHub(crate::reader_hub::worker::Notice),
     FetcherRemoveDocument(u32, PathBuf),
     FetcherSearch {
         id: u32,
@@ -618,6 +619,7 @@ pub enum EntryId {
     About,
     SystemInfo,
     LoadLibrary(usize),
+    ReaderHubSync,
     Load(PathBuf),
     Flush,
     Save,

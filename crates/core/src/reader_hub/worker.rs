@@ -3,6 +3,7 @@
 use super::adapters::store::{JsonFileStore, STATE_FILE};
 use super::adapters::wire::HttpHub;
 use super::domain::adopt::adopt;
+pub use super::domain::file_name;
 use super::domain::ports::{Hub, HubError, StateStore};
 use super::domain::queue::{record_local, take_batch};
 use super::domain::types::{ClientState, LocalDoc, Plan, Reply, SyncOutcome, SyncResult};
@@ -60,11 +61,6 @@ impl fmt::Display for StatusLine {
             StatusLine::Unauthorized => write!(f, "Jeton refusé"),
         }
     }
-}
-
-/// The flat name of a document's file in the library directory.
-pub fn file_name(id: &str, version: &str) -> String {
-    format!("{}-{}.epub", id, version.get(..12).unwrap_or(version))
 }
 
 /// Starts the worker with the real server and state file.

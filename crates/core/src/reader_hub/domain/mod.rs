@@ -5,6 +5,11 @@ pub mod ports;
 pub mod queue;
 pub mod types;
 
+/// The flat name of a document's file in the library directory.
+pub fn file_name(id: &str, version: &str) -> String {
+    format!("{}-{}.epub", id, version.get(..12).unwrap_or(version))
+}
+
 #[cfg(test)]
 pub(crate) mod fixtures {
     use super::types::*;
