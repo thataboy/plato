@@ -10,7 +10,6 @@ use crate::library::Library;
 use crate::metadata::SortMethod;
 use crate::settings::{LibraryMode, LibrarySettings, Settings};
 use crate::view::Event;
-use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
@@ -23,7 +22,6 @@ pub struct Session {
     status: Option<StatusLine>,
     manifest: Option<Reply>,
     open: worker::Open,
-    positions: RefCell<plato::Positions>,
     /// Wi-Fi was turned on for a sync: turn it back off after.
     wifi_ours: bool,
 }
@@ -67,7 +65,6 @@ pub fn start(context: &mut Context, hub: &Sender<Event>, always_online: bool) {
         status: None,
         manifest,
         open,
-        positions: RefCell::default(),
         wifi_ours: false,
     });
     library_loaded(context);
@@ -100,9 +97,7 @@ pub fn sync(context: &Context) {
 
 fn snapshot(s: &Session, library: &Library) {
     if let Some(m) = &s.manifest {
-        let open = s.open.lock().unwrap().clone();
-        let docs = plato::local_docs(library, m, open.as_deref(), &mut s.positions.borrow_mut());
-        s.tx.send(Command::Snapshot(docs)).ok();
+        s.tx.send(Command::Snapshot(plato::local_docs(library, m))).ok();
     }
 }
 
@@ -160,15 +155,14 @@ pub fn on_notice(context: &mut Context, notice: &Notice) -> bool {
             s.manifest = Some(manifest.clone());
             let open = s.open.lock().unwrap().clone();
             let open = open.as_deref();
-            let positions = s.positions.get_mut();
             if active {
-                plato::apply(&mut context.library, plan, manifest, open, positions);
+                plato::apply(&mut context.library, plan, manifest, open);
                 context.library.flush();
                 return true;
             }
             match Library::new(&s.library_path, LibraryMode::Database) {
                 Ok(mut library) => {
-                    plato::apply(&mut library, plan, manifest, open, positions);
+                    plato::apply(&mut library, plan, manifest, open);
                     library.flush();
                 }
                 Err(e) => eprintln!("reader-hub: can't load the library: {:#}", e),

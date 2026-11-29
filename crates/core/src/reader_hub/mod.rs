@@ -13,6 +13,10 @@ pub(crate) mod test_support {
     use std::ops::Deref;
     use std::path::{Path, PathBuf};
 
+    /// A one-spine EPUB, as reader-hub renders a Readeck article.
+    pub(crate) const ARTICLE: &str =
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/reader_hub/article.epub");
+
     pub(crate) const MANIFEST: &str = include_str!("../../tests/fixtures/reader_hub/manifest.json");
 
     /// The manifest fixture: documents d1 (v1) and d2 (v2), one library.
