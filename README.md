@@ -1,25 +1,25 @@
 # reader-kobo
 
-Client Kobo de [reader-hub](https://github.com/Crocmagnon/reader-hub), le serveur de synchronisation de lecture : il récupère les articles (Readeck) et synchronise l'état de lecture. C'est un fork de [Plato](https://github.com/baskerville/plato) de Bastien Dejean, via le fork de [thataboy](https://github.com/thataboy/plato). Licence AGPL-3.0.
+Kobo client for [reader-hub](https://github.com/Crocmagnon/reader-hub), the reading sync server: it fetches articles (Readeck) and syncs reading state. It is a fork of [Plato](https://github.com/baskerville/plato) by Bastien Dejean, through [thataboy's fork](https://github.com/thataboy/plato). License: AGPL-3.0.
 
 ### Installation (reader-kobo)
 
-1. Construire le paquet (voir [doc/BUILD.md](doc/BUILD.md), `tools/kobo-build.sh`) et copier le contenu de `dist/` dans `/mnt/onboard/.adds/reader-kobo/` sur la liseuse.
-2. Avec [NickelMenu](https://pgaskin.net/NickelMenu/), ajouter dans `/mnt/onboard/.kobo/nickel-menu/reader-kobo` (fichier `contrib/nickelmenu-reader-hub`) :
+1. Build the package (see [doc/BUILD.md](doc/BUILD.md), `tools/kobo-build.sh`) and copy the contents of `dist/` to `/mnt/onboard/.adds/reader-kobo/` on the e-reader.
+2. With [NickelMenu](https://pgaskin.net/NickelMenu/), create `/mnt/onboard/.adds/nm/reader-hub` with the line from `contrib/nickelmenu-reader-hub`:
 
    ```
    menu_item : main : Reader hub : cmd_spawn : quiet : exec /mnt/onboard/.adds/reader-kobo/plato.sh
    ```
 
-3. Créer `/mnt/onboard/.adds/reader-kobo/Settings.toml` à partir de `Settings-sample.toml` et ajouter :
+3. Create `/mnt/onboard/.adds/reader-kobo/Settings.toml` from `Settings-sample.toml` and add:
 
    ```toml
    [reader-hub]
    url = "https://reader-hub.example"
-   token = "<token de l'appareil>"
+   token = "<device token>"
 
    [reader]
-   ignore-document-css = true  # recommandé : le CSS des articles Readeck est remplacé par css/epub-user.css
+   ignore-document-css = true  # recommended: Readeck article CSS is replaced by css/epub-user.css
    ```
 
 ---

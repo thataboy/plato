@@ -99,11 +99,11 @@ You can install the importer with:
 ```
 
 
-## Build Kobo reproductible (reader-kobo)
+## Reproducible Kobo build (reader-kobo)
 
-`tools/kobo-build.sh` prépare l'environnement et enchaîne `./build.sh` puis `./dist.sh`, ce qui produit `dist/`. Variables : `KOBO_TC_BIN` (dossier des `arm-linux-gnueabihf-*`, koxtoolchain kobov4) et `PATCHELF_BIN` (dossier de `patchelf`).
+`tools/kobo-build.sh` sets up the environment and runs `./build.sh` then `./dist.sh`, producing `dist/`. It reads `KOBO_TC_BIN` (default `~/.cache/kobo-tc/tcbin`, the `arm-linux-gnueabihf-*` binaries) and `PATCHELF_BIN` (default `~/.cache/kobo-tc/pbin`, holding `patchelf`). `~/.cache/kobo-tc` was built by unpacking the koxtoolchain `kobov4` release into `tc4/`, symlinking its `arm-kobov4-linux-gnueabihf-*` binaries as `tcbin/arm-linux-gnueabihf-*`, and putting a `patchelf` binary in `pbin/`.
 
-## Développement sur l'hôte
+## Host development
 
-- `tools/dev-env.sh` : compile MuPDF en bibliothèques statiques hôte, pour `cargo test` et l'émulateur.
-- `tools/emu-start.sh` : lance l'émulateur ; `tools/emu` pilote l'émulateur lancé.
+- `tools/dev-env.sh`: builds MuPDF as host static libraries, for `cargo test` and the emulator.
+- `tools/emu-start.sh`: starts the emulator; `tools/emu` drives it.
