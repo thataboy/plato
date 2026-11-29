@@ -2,7 +2,7 @@
 
 use super::adapters::store::{JsonFileStore, STATE_FILE};
 use super::adapters::wire::HttpHub;
-use super::domain::adopt::adopt;
+use super::domain::adopt::{adopt, downloads};
 pub use super::domain::file_name;
 use super::domain::ports::{Hub, HubError, StateStore};
 use super::domain::queue::{record_local, take_batch};
@@ -185,7 +185,7 @@ impl<H: Hub, S: StateStore, F: Fn(Notice)> Worker<H, S, F> {
     }
 
     fn post(&mut self) {
-        let held = self.held();
+        let held = self.state.manifest.as_ref().map(|m| self.held(m)).unwrap_or_default();
         let batch = take_batch(&self.state, &held);
         let reply = match self.hub.sync(&batch) {
             Ok(r) => r,
@@ -197,12 +197,16 @@ impl<H: Hub, S: StateStore, F: Fn(Notice)> Worker<H, S, F> {
             }
         };
         let sent: Vec<String> = batch.updates.into_iter().map(|u| u.id).collect();
+        // A failed download is fetched next time; until then its document is not adopted.
+        let downloaded: Vec<_> = downloads(&reply, &held, self.open.as_deref())
+            .into_iter()
+            .filter(|(id, version)| self.download(id, version))
+            .collect();
+        let held = self.held(&reply);
         let manifest = reply.clone();
         let mut plan = adopt(&mut self.state, &sent, reply, &held, self.open.as_deref());
+        plan.download = downloaded;
         self.save();
-        // Only files actually on disk reach Plato; the others are fetched next time.
-        plan.download
-            .retain(|(id, version)| self.download(id, version));
         (self.notify)(Notice::Applied(plan, manifest));
         let at = chrono::Local::now().format("%-H h %M").to_string();
         self.finish(SyncResult::Ok, StatusLine::SyncedAt(at));
@@ -220,11 +224,8 @@ impl<H: Hub, S: StateStore, F: Fn(Notice)> Worker<H, S, F> {
         ok
     }
 
-    /// The documents of the last manifest whose file is in the library directory.
-    fn held(&self) -> BTreeMap<String, String> {
-        let Some(m) = &self.state.manifest else {
-            return BTreeMap::new();
-        };
+    /// The documents of `m` whose file is in the library directory.
+    fn held(&self, m: &Reply) -> BTreeMap<String, String> {
         m.documents
             .iter()
             .filter(|d| self.dir.join(file_name(&d.id, &d.file)).exists())
@@ -545,6 +546,12 @@ mod tests {
             plans(&notices)[1].download,
             vec![("d2".into(), "v2".into())]
         );
+        // d2, being read elsewhere, gets its state once its file is in.
+        let plans = plans(&notices);
+        assert!(plans[0].apply_status.iter().all(|(id, _)| id != "d2"));
+        assert!(plans[0].apply_position.iter().all(|(id, _)| id != "d2"));
+        assert_eq!(plans[1].apply_status, vec![("d2".into(), LocalStatus::Reading)]);
+        assert_eq!(plans[1].apply_position[0].0, "d2");
         assert_eq!(
             fs::read_to_string(dir.join("d2-v2.epub")).unwrap(),
             "epub v2"

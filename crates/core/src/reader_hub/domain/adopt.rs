@@ -4,7 +4,26 @@ use super::queue::update;
 use super::types::{ClientState, DocState, Kind, LocalSnapshot, LocalStatus, Plan, Reply};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Adopts the reconciled manifest the server answered the batch `sent` with.
+/// The files to download for `reply`: missing or held in an older version, except the open
+/// document's, replaced once it is closed.
+pub fn downloads(
+    reply: &Reply,
+    held: &BTreeMap<String, String>,
+    open: Option<&str>,
+) -> Vec<(String, String)> {
+    reply
+        .documents
+        .iter()
+        .filter(|d| held.get(&d.id) != Some(&d.file) && Some(d.id.as_str()) != open)
+        .map(|d| (d.id.clone(), d.file.clone()))
+        .collect()
+}
+
+/// Adopts the reconciled manifest the server answered the batch `sent` with. `held`: the
+/// files on disk once the downloads are done.
+///
+/// Only what Plato will apply is adopted: a document whose current file is not held keeps
+/// its adopted state, so that its status and position are planned once it is.
 pub fn adopt(
     state: &mut ClientState,
     sent: &[String],
@@ -54,9 +73,13 @@ pub fn adopt(
         }
         let prev = d.adopted.clone();
         let mut next = s.clone();
+        let deferred = held.get(id) != Some(&doc.file);
+        if deferred && prev.is_none() {
+            continue;
+        }
 
         match &prev {
-            Some(p) if status_queued => {
+            Some(p) if status_queued || deferred => {
                 next.cycle = p.cycle;
                 next.status = p.status.clone();
             }
@@ -94,6 +117,8 @@ pub fn adopt(
         } else if open == Some(id.as_str()) {
             plan.deferred.push(id.clone());
             false
+        } else if deferred {
+            false
         } else {
             plan.apply_position.push((id.clone(), s.position.clone()));
             d.local.position = Some(s.position.clone());
@@ -123,12 +148,6 @@ pub fn adopt(
     }
 
     let listed: BTreeSet<&str> = reply.documents.iter().map(|d| d.id.as_str()).collect();
-    plan.download = reply
-        .documents
-        .iter()
-        .filter(|d| held.get(&d.id) != Some(&d.file) && Some(d.id.as_str()) != open)
-        .map(|d| (d.id.clone(), d.file.clone()))
-        .collect();
     plan.delete = held
         .keys()
         .filter(|id| !listed.contains(id.as_str()) && Some(id.as_str()) != open)
@@ -325,6 +344,39 @@ mod tests {
     }
 
     #[test]
+    fn document_not_held_is_planned_once_it_is() {
+        let mut s = ClientState::default();
+        let m = manifest(vec![doc("d", server_state(1, "reading", 0.6, 4, "other"))]);
+        let none = BTreeMap::new();
+        let plan = adopt(&mut s, &[], m.clone(), &none, None);
+        assert_eq!(plan, Plan::default());
+        assert_eq!(s.docs["d"].adopted, None);
+
+        let plan = adopt(&mut s, &[], m, &held(), None);
+        assert_eq!(plan.apply_status, vec![("d".to_string(), LocalStatus::Reading)]);
+        assert_eq!(plan.apply_position, vec![("d".to_string(), pos(0.6))]);
+        // Plato now holds what was planned: nothing to send back.
+        record_local(&mut s, &local(LocalStatus::Reading, Some(0.6)));
+        assert!(s.queue.is_empty(), "{:?}", s.queue);
+    }
+
+    #[test]
+    fn new_version_not_held_keeps_adopted_state() {
+        let mut s = reading();
+        let mut d = doc("d", server_state(1, "read", 0.7, 4, "other"));
+        d.file = "v2".into();
+        let plan = adopt(&mut s, &[], manifest(vec![d.clone()]), &held(), None);
+        assert_eq!(plan, Plan::default());
+        assert_eq!(s.docs["d"].adopted, reading().docs["d"].adopted);
+        assert_eq!(s.docs["d"].local, reading().docs["d"].local);
+
+        let held = BTreeMap::from([("d".to_string(), "v2".to_string())]);
+        let plan = adopt(&mut s, &[], manifest(vec![d]), &held, None);
+        assert_eq!(plan.apply_status, vec![("d".to_string(), LocalStatus::Finished)]);
+        assert_eq!(plan.apply_position, vec![("d".to_string(), pos(0.7))]);
+    }
+
+    #[test]
     fn downloads_and_deletes_skip_open_document() {
         let held = BTreeMap::from([
             ("old".to_string(), "v0".to_string()),
@@ -334,18 +386,18 @@ mod tests {
         let st = || server_state(1, "unread", 0.0, 0, "");
         let m = manifest(vec![doc("old", st()), doc("same", st()), doc("new", st())]);
 
-        let mut s = ClientState::default();
-        let plan = adopt(&mut s, &[], m.clone(), &held, None);
         assert_eq!(
-            plan.download,
+            downloads(&m, &held, None),
             vec![("old".into(), "v1".into()), ("new".into(), "v1".into())]
         );
+        assert_eq!(downloads(&m, &held, Some("old")), vec![("new".into(), "v1".into())]);
+
+        let mut s = ClientState::default();
+        let plan = adopt(&mut s, &[], m.clone(), &held, None);
         assert_eq!(plan.delete, vec!["gone".to_string()]);
         assert_eq!(s.manifest, Some(m.clone()));
         assert!(s.docs.contains_key("new"));
 
-        let plan = adopt(&mut s, &[], m.clone(), &held, Some("old"));
-        assert_eq!(plan.download, vec![("new".into(), "v1".into())]);
         let plan = adopt(&mut s, &[], m, &held, Some("gone"));
         assert!(plan.delete.is_empty());
     }
