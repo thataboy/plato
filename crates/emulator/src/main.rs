@@ -59,7 +59,8 @@ const DEFAULT_ROTATION: i8 = 1;
 const CLOCK_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
 pub fn build_context(fb: Box<dyn Framebuffer>) -> Result<Context, Error> {
-    let settings = load_toml::<Settings, _>(SETTINGS_PATH)?;
+    let mut settings = load_toml::<Settings, _>(SETTINGS_PATH)?;
+    plato_core::reader_hub::ui::declare_library(&mut settings);
     let library_settings = &settings.libraries[settings.selected_library];
     let library = Library::new(&library_settings.path, library_settings.mode)?;
 

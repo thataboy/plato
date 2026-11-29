@@ -3,13 +3,14 @@
 use super::adapters::plato;
 use super::adapters::store::{JsonFileStore, STATE_FILE};
 use super::domain::ports::StateStore;
-use super::domain::types::Reply;
+use super::domain::types::{LocalStatus, Reply};
 use super::worker::{self, Command, Notice, StatusLine};
 use crate::context::Context;
 use crate::library::Library;
 use crate::metadata::SortMethod;
-use crate::settings::{LibraryMode, LibrarySettings};
+use crate::settings::{LibraryMode, LibrarySettings, Settings};
 use crate::view::Event;
+use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
@@ -22,23 +23,34 @@ pub struct Session {
     status: Option<StatusLine>,
     manifest: Option<Reply>,
     open: Option<String>,
+    /// Server statuses of the open document, set once it is closed.
+    deferred_status: Vec<(String, LocalStatus)>,
+    positions: RefCell<plato::Positions>,
     /// Wi-Fi was turned on for a sync: turn it back off after.
     wifi_ours: bool,
 }
 
-/// Without `[reader-hub]`, does nothing. Otherwise declares its library, starts the worker,
-/// and syncs if that library is selected.
-pub fn start(context: &mut Context, hub: &Sender<Event>, always_online: bool) {
-    let Some(rh) = context.settings.reader_hub.clone() else { return };
-    if !context.settings.libraries.iter().any(|l| l.path == rh.library_path) {
-        context.settings.libraries.push(LibrarySettings {
+/// With `[reader-hub]`, declares its library, never saved to `Settings.toml`. Called right
+/// after loading the settings, so that a saved selection of that library stays valid.
+pub fn declare_library(settings: &mut Settings) {
+    let Some(rh) = &settings.reader_hub else { return };
+    if !settings.libraries.iter().any(|l| l.path == rh.library_path) {
+        settings.libraries.push(LibrarySettings {
             name: "Reader hub".to_string(),
             path: rh.library_path.clone(),
             mode: LibraryMode::Database,
             sort_method: SortMethod::Rank,
+            transient: true,
             ..Default::default()
         });
     }
+}
+
+/// Without `[reader-hub]`, does nothing. Otherwise starts the worker, and syncs if its library
+/// is selected.
+pub fn start(context: &mut Context, hub: &Sender<Event>, always_online: bool) {
+    let Some(rh) = context.settings.reader_hub.clone() else { return };
+    declare_library(&mut context.settings);
     if let Err(e) = fs::create_dir_all(&rh.library_path) {
         eprintln!("reader-hub: can't create {}: {}", rh.library_path.display(), e);
     }
@@ -56,6 +68,8 @@ pub fn start(context: &mut Context, hub: &Sender<Event>, always_online: bool) {
         status: None,
         manifest,
         open: None,
+        deferred_status: Vec::new(),
+        positions: RefCell::default(),
         wifi_ours: false,
     });
     library_loaded(context);
@@ -88,7 +102,7 @@ pub fn sync(context: &Context) {
 
 fn snapshot(s: &Session, library: &Library) {
     if let Some(m) = &s.manifest {
-        let docs = plato::local_docs(library, m, s.open.as_deref());
+        let docs = plato::local_docs(library, m, s.open.as_deref(), &mut s.positions.borrow_mut());
         s.tx.send(Command::Snapshot(docs)).ok();
     }
 }
@@ -104,9 +118,16 @@ pub fn opened(context: &mut Context, path: &Path) {
 
 /// A reader closed, after saving its reading state to the library.
 pub fn reader_closed(context: &mut Context) {
+    let active = is_active(context);
     let Some(s) = context.reader_hub.as_mut() else { return };
     if s.open.take().is_some() {
         s.tx.send(Command::SetOpen(None)).ok();
+    }
+    let deferred = std::mem::take(&mut s.deferred_status);
+    if let (true, Some(m)) = (active, &s.manifest) {
+        for (id, status) in deferred {
+            plato::set_status(&mut context.library, m, &id, status);
+        }
     }
     sync(context);
 }
@@ -148,13 +169,14 @@ pub fn on_notice(context: &mut Context, notice: &Notice) -> bool {
         Notice::Applied(plan, manifest) => {
             s.manifest = Some(manifest.clone());
             let open = s.open.as_deref();
+            let positions = s.positions.get_mut();
             if active {
-                plato::apply(&mut context.library, plan, manifest, open);
+                s.deferred_status = plato::apply(&mut context.library, plan, manifest, open, positions);
                 return true;
             }
             match Library::new(&s.library_path, LibraryMode::Database) {
                 Ok(mut library) => {
-                    plato::apply(&mut library, plan, manifest, open);
+                    s.deferred_status = plato::apply(&mut library, plan, manifest, open, positions);
                     library.flush();
                 }
                 Err(e) => eprintln!("reader-hub: can't load the library: {:#}", e),

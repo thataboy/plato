@@ -114,6 +114,7 @@ fn build_context(fb: Box<dyn Framebuffer>, stock_power: bool) -> Result<Context,
     #[cfg(all(target_arch = "arm", target_env = "musl"))]
     crate::kindle::prepare_settings(&mut settings);
 
+    reader_hub::declare_library(&mut settings);
     if settings.libraries.is_empty() {
         return Err(format_err!("no libraries found"));
     }

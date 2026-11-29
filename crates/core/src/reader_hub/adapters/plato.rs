@@ -5,12 +5,18 @@
 
 use super::epub::{to_native, to_protocol};
 use crate::document::epub::EpubDocument;
+use crate::document::Document;
 use crate::library::{Library, VirtualDirs};
 use crate::metadata::{Info, ReaderInfo, SimpleStatus};
 use crate::reader_hub::domain::file_name;
-use crate::reader_hub::domain::types::{LocalDoc, LocalStatus, Plan, Reply, ServerDoc};
-use std::collections::BTreeMap;
+use crate::reader_hub::domain::types::{LocalDoc, LocalStatus, Plan, Position, Reply, ServerDoc};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+
+/// The positions last converted or applied, by (document ID, file version):
+/// (native offset, protocol position). Spares opening the EPUB while the offset is unchanged,
+/// and reads an applied server position back exactly.
+pub type Positions = HashMap<(String, String), (usize, Position)>;
 
 pub fn info_from_manifest_document(doc: &ServerDoc) -> Info {
     let mut info = Info {
@@ -31,37 +37,52 @@ pub fn info_from_manifest_document(doc: &ServerDoc) -> Info {
 
 /// `epub`: the document's file, opened only for a position.
 pub fn local_doc_from_reader_info(
-    id: &str,
-    version: &str,
+    doc: &ServerDoc,
     reader: Option<&ReaderInfo>,
     epub: &Path,
+    memo: &mut Positions,
 ) -> LocalDoc {
     let (status, position) = match reader {
         None => (LocalStatus::New, None),
         Some(r) if r.finished => (LocalStatus::Finished, None),
         Some(r) => {
-            // Byte offsets don't depend on the layout: the default one will do.
-            let position = EpubDocument::new(epub)
-                .ok()
-                .and_then(|mut doc| to_protocol(&mut doc, version, r.current_page));
+            let (id, version, server) = (&doc.id, &doc.file, &doc.state.position);
+            let key = (id.clone(), version.clone());
+            let position = match memo.get(&key) {
+                Some((offset, pos)) if *offset == r.current_page => Some(pos.clone()),
+                _ => {
+                    // Byte offsets don't depend on the layout: the default one will do.
+                    let pos = EpubDocument::new(epub).ok().and_then(|mut epub| {
+                        // Still at the server's position: report it as is, not requantized.
+                        if &server.file == version && to_native(&mut epub, server) == Some(r.current_page) {
+                            return Some(server.clone());
+                        }
+                        to_protocol(&mut epub, version, r.current_page)
+                    });
+                    if let Some(p) = &pos {
+                        memo.insert(key, (r.current_page, p.clone()));
+                    }
+                    pos
+                }
+            };
             (LocalStatus::Reading, position)
         }
     };
-    LocalDoc { id: id.to_string(), status, position, open: false }
+    LocalDoc { id: doc.id.clone(), status, position, open: false }
 }
 
 /// The library's entries for the manifest's documents.
-pub fn local_docs(lib: &Library, manifest: &Reply, open: Option<&str>) -> Vec<LocalDoc> {
+pub fn local_docs(lib: &Library, manifest: &Reply, open: Option<&str>, memo: &mut Positions) -> Vec<LocalDoc> {
     manifest
         .documents
         .iter()
         .filter_map(|d| {
             let info = entry(lib, &file_name(&d.id, &d.file))?;
             let mut l = local_doc_from_reader_info(
-                &d.id,
-                &d.file,
+                d,
                 info.reader.as_ref(),
                 &lib.home.join(&info.file.path),
+                memo,
             );
             l.open = open == Some(d.id.as_str());
             Some(l)
@@ -81,7 +102,14 @@ pub fn document_id(lib: &Library, path: &Path) -> Option<String> {
 /// Brings the library in line with the manifest: adds (or updates) the documents whose file is on disk,
 /// removes unlisted documents and superseded versions (never `open`, removed once closed),
 /// applies the plan's statuses and positions, shows the manifest's libraries.
-pub fn apply(lib: &mut Library, plan: &Plan, manifest: &Reply, open: Option<&str>) {
+/// Returns the statuses of `open`, to set once it is closed.
+pub fn apply(
+    lib: &mut Library,
+    plan: &Plan,
+    manifest: &Reply,
+    open: Option<&str>,
+    memo: &mut Positions,
+) -> Vec<(String, LocalStatus)> {
     let ours: Vec<(String, PathBuf, Option<ReaderInfo>)> = lib
         .db
         .values()
@@ -100,10 +128,11 @@ pub fn apply(lib: &mut Library, plan: &Plan, manifest: &Reply, open: Option<&str
         // Already listed, or imported by Plato from the EPUB: the manifest's metadata wins.
         let fp = lib.paths.get(Path::new(path)).copied();
         if let Some(old) = fp.and_then(|fp| lib.db.get_mut(&fp)) {
-            info.reader = old.reader.take();
-            info.added = old.added;
-            *old = info;
-            lib.has_db_changed = true;
+            let shown = |i: &Info| (i.title.clone(), i.author.clone(), i.language.clone(), i.identifier.clone());
+            if shown(old) != shown(&info) {
+                (old.title, old.author, old.language, old.identifier) = shown(&info);
+                lib.has_db_changed = true;
+            }
             continue;
         }
         if !lib.home.join(path).exists() {
@@ -128,14 +157,13 @@ pub fn apply(lib: &mut Library, plan: &Plan, manifest: &Reply, open: Option<&str
         }
     }
 
+    let mut deferred = Vec::new();
     for (id, status) in &plan.apply_status {
-        if let Some(path) = current.get(id.as_str()).filter(|p| entry(lib, p).is_some()) {
-            let status = match status {
-                LocalStatus::New => SimpleStatus::New,
-                LocalStatus::Reading => SimpleStatus::Reading,
-                LocalStatus::Finished => SimpleStatus::Finished,
-            };
-            lib.set_status(path, status);
+        // The reader would overwrite it on close.
+        if open == Some(id.as_str()) {
+            deferred.push((id.clone(), *status));
+        } else {
+            set_status(lib, manifest, id, *status);
         }
     }
 
@@ -145,16 +173,36 @@ pub fn apply(lib: &mut Library, plan: &Plan, manifest: &Reply, open: Option<&str
         let Some(mut reader) = entry(lib, path).and_then(|info| info.reader.clone()) else {
             continue;
         };
+        // The shelf's progress is current_page / pages_count, both in bytes for an EPUB.
         let offset = EpubDocument::new(lib.home.join(path))
             .ok()
-            .and_then(|mut doc| to_native(&mut doc, pos));
-        if let Some(offset) = offset {
+            .and_then(|mut doc| Some((to_native(&mut doc, pos)?, doc.pages_count())));
+        if let Some((offset, pages_count)) = offset {
             reader.current_page = offset;
+            reader.pages_count = pages_count;
             lib.sync_reader_info(path, &reader);
+            let version = &manifest.documents.iter().find(|d| &d.id == id).unwrap().file;
+            memo.insert((id.clone(), version.clone()), (offset, pos.clone()));
         }
     }
 
     lib.set_virtual_dirs(Some(virtual_dirs(manifest)));
+    deferred
+}
+
+/// Sets the status of the manifest's document `id`, if the library holds it.
+pub fn set_status(lib: &mut Library, manifest: &Reply, id: &str, status: LocalStatus) {
+    let Some(d) = manifest.documents.iter().find(|d| d.id == id) else { return };
+    let path = file_name(&d.id, &d.file);
+    if entry(lib, &path).is_none() {
+        return;
+    }
+    let status = match status {
+        LocalStatus::New => SimpleStatus::New,
+        LocalStatus::Reading => SimpleStatus::Reading,
+        LocalStatus::Finished => SimpleStatus::Finished,
+    };
+    lib.set_status(&path, status);
 }
 
 /// The manifest's libraries, each listing its documents in rank order.
@@ -192,6 +240,8 @@ fn is_ours(info: &Info) -> bool {
 mod tests {
     use super::*;
     use crate::reader_hub::adapters::wire::parse_reply;
+    use crate::reader_hub::domain::queue::record_local;
+    use crate::reader_hub::domain::types::{ClientState, DocState, LocalSnapshot};
     use crate::settings::LibraryMode;
     use chrono::{DateTime, Local};
     use std::fs;
@@ -229,23 +279,57 @@ mod tests {
     #[test]
     fn local_doc_from_reader_info() {
         let path = Path::new(ARTICLE);
-        let new = super::local_doc_from_reader_info("d1", "v1", None, path);
+        let memo = &mut Positions::new();
+        let d1 = &manifest().documents[0];
+        let new = super::local_doc_from_reader_info(d1, None, path, memo);
         assert_eq!((new.status, new.position), (LocalStatus::New, None));
 
         let mut r = ReaderInfo::default();
         r.finished = true;
-        let done = super::local_doc_from_reader_info("d1", "v1", Some(&r), path);
+        let done = super::local_doc_from_reader_info(d1, Some(&r), path, memo);
         assert_eq!((done.status, done.position), (LocalStatus::Finished, None));
 
         r.finished = false;
         r.current_page = 900;
-        let reading = super::local_doc_from_reader_info("d1", "v1", Some(&r), path);
+        let reading = super::local_doc_from_reader_info(d1, Some(&r), path, memo);
         let mut doc = EpubDocument::new(path).unwrap();
         assert_eq!(reading.status, LocalStatus::Reading);
         assert_eq!(reading.position, to_protocol(&mut doc, "v1", 900));
-        assert!(reading.position.unwrap().fraction > 0.0);
+        assert!(reading.position.as_ref().unwrap().fraction > 0.0);
         assert_eq!(reading.id, "d1");
         assert!(!reading.open);
+
+        // Same offset: the EPUB isn't opened again (this path doesn't exist).
+        let gone = Path::new("/nonexistent.epub");
+        let again = super::local_doc_from_reader_info(d1, Some(&r), gone, memo);
+        assert_eq!(again.position, reading.position);
+        r.current_page = 901;
+        let moved = super::local_doc_from_reader_info(d1, Some(&r), gone, memo);
+        assert_eq!(moved.position, None);
+
+        // Nothing memoized yet (after a restart): the offset of the server's position reads
+        // back as that position.
+        let mut d1 = d1.clone();
+        d1.state.position = Position { file: "v1".into(), fraction: 0.5, ..d1.state.position };
+        let mut doc = EpubDocument::new(path).unwrap();
+        r.current_page = to_native(&mut doc, &d1.state.position).unwrap();
+        let fresh = &mut Positions::new();
+        let back = super::local_doc_from_reader_info(&d1, Some(&r), path, fresh);
+        assert_eq!(back.position, Some(d1.state.position.clone()));
+    }
+
+    #[test]
+    fn open_document_status_waits_for_close() {
+        let mut lib = library("open-status");
+        let m = manifest();
+        fs::copy(ARTICLE, lib.home.join("d1-v1.epub")).unwrap();
+        let plan = Plan { apply_status: vec![("d1".into(), LocalStatus::Finished)], ..Plan::default() };
+        let deferred = apply(&mut lib, &plan, &m, Some("d1"), &mut Positions::new());
+        assert_eq!(deferred, vec![("d1".to_string(), LocalStatus::Finished)]);
+        assert_eq!(entry(&lib, "d1-v1.epub").unwrap().simple_status(), SimpleStatus::New);
+        set_status(&mut lib, &m, "d1", LocalStatus::Finished);
+        assert_eq!(entry(&lib, "d1-v1.epub").unwrap().simple_status(), SimpleStatus::Finished);
+        fs::remove_dir_all(&lib.home).unwrap();
     }
 
     fn library(name: &str) -> Library {
@@ -297,7 +381,9 @@ mod tests {
             apply_position: vec![("d1".into(), pos.clone()), ("d2".into(), pos.clone())],
             ..Plan::default()
         };
-        apply(&mut lib, &plan, &m, Some("open"));
+        let memo = &mut Positions::new();
+        let deferred = apply(&mut lib, &plan, &m, Some("open"), memo);
+        assert!(deferred.is_empty());
 
         let d1 = entry(&lib, "d1-v1.epub").expect("d1 added");
         assert_eq!(d1.title, "First");
@@ -305,6 +391,7 @@ mod tests {
         let mut doc = EpubDocument::new(ARTICLE).unwrap();
         let native = to_native(&mut doc, &pos).unwrap();
         assert_eq!(d1.reader.as_ref().unwrap().current_page, native);
+        assert_eq!(d1.reader.as_ref().unwrap().pages_count, doc.pages_count());
         // The new version keeps the old one's reading state, then the server's position.
         let d2 = entry(&lib, "d2-v2.epub").expect("d2 added");
         assert_eq!(d2.simple_status(), SimpleStatus::Reading);
@@ -321,10 +408,21 @@ mod tests {
         let titles: Vec<&str> = files.iter().map(|i| i.title.as_str()).collect();
         assert_eq!(titles, ["Second", "First"]);
 
-        let docs = local_docs(&lib, &m, Some("d2"));
+        let docs = local_docs(&lib, &m, Some("d2"), memo);
         assert_eq!(docs.len(), 2);
         assert_eq!((docs[0].id.as_str(), docs[0].status), ("d1", LocalStatus::Finished));
         assert_eq!((docs[1].id.as_str(), docs[1].open), ("d2", true));
+        // The applied position reads back as the server's, exactly: nothing to send back.
+        assert_eq!(docs[1].position, Some(pos.clone()));
+        let mut state = ClientState::default();
+        state.docs.insert("d2".into(), DocState {
+            adopted: Some(m.documents[1].state.clone()),
+            last_write_id: String::new(),
+            local: LocalSnapshot { status: LocalStatus::Reading, position: Some(pos.clone()) },
+            pending_cycle_token: None,
+        });
+        record_local(&mut state, &docs);
+        assert!(state.queue.is_empty(), "{:?}", state.queue);
         assert_eq!(document_id(&lib, Path::new("d2-v2.epub")).as_deref(), Some("d2"));
         assert_eq!(document_id(&lib, Path::new("book.epub")), None);
         fs::remove_dir_all(&lib.home).unwrap();
