@@ -13,17 +13,24 @@ pub struct JsonFileStore {
 }
 
 impl StateStore for JsonFileStore {
-    /// The default state when the file is missing or unreadable.
+    /// The default state when the file is missing or unreadable; an unreadable file is kept
+    /// aside as `<name>.bad`, not overwritten by the next save.
     fn load(&self) -> ClientState {
         let Ok(bytes) = fs::read(&self.path) else {
             return ClientState::default();
         };
         serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+            let mut bad = self.path.as_os_str().to_owned();
+            bad.push(".bad");
             eprintln!(
-                "reader-hub: ignoring unreadable state file {}: {}",
+                "reader-hub: unreadable state file {} ({}), moved to {}",
                 self.path.display(),
-                e
+                e,
+                bad.to_string_lossy()
             );
+            if let Err(e) = fs::rename(&self.path, &bad) {
+                eprintln!("reader-hub: can't move it: {}", e);
+            }
             ClientState::default()
         })
     }
@@ -48,11 +55,11 @@ impl StateStore for JsonFileStore {
 mod tests {
     use super::*;
     use crate::reader_hub::domain::types::{SyncOutcome, SyncResult};
+    use crate::reader_hub::test_support::TempDir;
 
     #[test]
     fn state_save_is_atomic() {
-        let dir = std::env::temp_dir().join(format!("reader-hub-state-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = TempDir::new("state");
         let store = JsonFileStore {
             path: dir.join(STATE_FILE),
         };
@@ -79,6 +86,10 @@ mod tests {
 
         fs::write(&store.path, "{\"queue\": [").unwrap();
         assert_eq!(store.load(), ClientState::default());
-        fs::remove_dir_all(&dir).unwrap();
+        assert!(!store.path.exists());
+        assert_eq!(
+            fs::read_to_string(dir.join(format!("{STATE_FILE}.bad"))).unwrap(),
+            "{\"queue\": ["
+        );
     }
 }

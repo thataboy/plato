@@ -165,20 +165,25 @@ first slice (Readeck only) is deployed. This document designs the client's first
   number of documents equals `count`. Otherwise the sync is a failure: nothing is deleted, the queue
   is kept.
 - **After a complete reply**:
-  1. drop from the queue every update that was sent in this request (the server applied or
-     absorbed them all; updates queued meanwhile stay);
-  2. record the `tokens` mapping (cycle token → cycle number) and rewrite queued updates that cite a
-     now-known token to cite the number;
-  3. for each document: adopt the server state field by field, **except fields that still have
-     queued updates** (see "Reading state");
-  4. download missing files and files held in an older version (`GET {url}/api/v1/files/{version}`
+  1. download missing files and files held in an older version (`GET {url}/api/v1/files/{version}`
      with the same bearer), to a temp file then rename; never replace the file of the open document,
      do it once it is closed;
+  2. drop from the queue every update that was sent in this request (the server applied or
+     absorbed them all; updates queued meanwhile stay);
+  3. record the `tokens` mapping (cycle token → cycle number) and rewrite queued updates that cite a
+     now-known token to cite the number;
+  4. for each document: adopt the server state field by field, **except fields that still have
+     queued updates** (see "Reading state"), and except documents Plato cannot apply it to yet:
+     the open document (the reader would overwrite its state on close) and documents whose current
+     file is not on disk; they keep their adopted state until the sync that follows their close or
+     download, which adopts and applies it;
   5. delete documents no longer listed (file, Plato metadata, reading state), **never the open
      document**, which is deleted once closed;
   6. refresh the home view.
 - Downloads can be resumed across syncs: a missing file is simply fetched again next time. A
-  document whose file is not downloaded yet appears in the list greyed out and cannot be opened.
+  document whose file is not downloaded yet is not listed; it appears once downloaded.
+  *(Changed during the build: the greyed-out, unopenable entry was dropped; listing only what can
+  be opened costs nothing.)*
 
 ### Reading state
 

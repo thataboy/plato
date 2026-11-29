@@ -1,18 +1,25 @@
 //! Runs the sync on its own thread: Plato sends commands, the worker answers with notices.
 
+use super::adapters::epub;
 use super::adapters::store::{JsonFileStore, STATE_FILE};
 use super::adapters::wire::HttpHub;
-use super::domain::adopt::adopt;
-pub use super::domain::file_name;
+use super::domain::adopt::{adopt, downloads};
+use super::domain::file_name;
 use super::domain::ports::{Hub, HubError, StateStore};
-use super::domain::queue::{record_local, take_batch};
-use super::domain::types::{ClientState, LocalDoc, Plan, Reply, SyncOutcome, SyncResult};
+use super::domain::queue::record_local;
+use super::domain::types::{
+    Batch, ClientState, LocalDoc, LocalStatus, NativeDoc, NativePlan, Position, Reply,
+    SyncOutcome, SyncResult,
+};
+use crate::document::epub::EpubDocument;
+use crate::document::Document;
 use crate::settings::ReaderHubSettings;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,10 +33,12 @@ pub enum Command {
     /// Wi-Fi came up; only ends a running Wi-Fi wait.
     NetUp,
     /// Plato's current view of the reader-hub documents.
-    Snapshot(Vec<LocalDoc>),
-    /// The document open on screen, if any.
-    SetOpen(Option<String>),
+    Snapshot(Vec<NativeDoc>),
 }
+
+/// The ID of the document open on screen, if any: set by the UI thread as it opens and
+/// closes it, read by the worker as late as it can.
+pub type Open = Arc<Mutex<Option<String>>>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Notice {
@@ -37,7 +46,7 @@ pub enum Notice {
     /// Turn Wi-Fi on (true) or back off (false).
     WantWifi(bool),
     /// A reply was adopted: Plato applies the plan and refreshes from the manifest.
-    Applied(Plan, Reply),
+    Applied(NativePlan, Reply),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -66,6 +75,7 @@ impl fmt::Display for StatusLine {
 /// Starts the worker with the real server and state file.
 pub fn spawn(
     settings: ReaderHubSettings,
+    open: Open,
     notices: impl Fn(Notice) + Send + 'static,
 ) -> Sender<Command> {
     let store = JsonFileStore {
@@ -73,7 +83,7 @@ pub fn spawn(
     };
     let dir = settings.library_path.clone();
     let hub = move || HttpHub::new(&settings.url, &settings.token);
-    spawn_with(hub, store, dir, WIFI_WAIT, notices)
+    spawn_with(hub, store, dir, open, WIFI_WAIT, notices)
 }
 
 /// `hub` is built on the worker thread.
@@ -81,6 +91,7 @@ pub(crate) fn spawn_with<H: Hub>(
     hub: impl FnOnce() -> H + Send + 'static,
     store: impl StateStore + Send + 'static,
     dir: PathBuf,
+    open: Open,
     wifi_wait: Duration,
     notices: impl Fn(Notice) + Send + 'static,
 ) -> Sender<Command> {
@@ -93,8 +104,12 @@ pub(crate) fn spawn_with<H: Hub>(
             state: store.load(),
             hub: hub(),
             store,
+            positions: Positions {
+                dir: dir.clone(),
+                memo: HashMap::new(),
+            },
             dir,
-            open: None,
+            open,
             wifi_wait,
             notify: notices,
             rx,
@@ -108,8 +123,9 @@ struct Worker<H, S, F> {
     hub: H,
     store: S,
     dir: PathBuf,
+    positions: Positions,
     state: ClientState,
-    open: Option<String>,
+    open: Open,
     wifi_wait: Duration,
     notify: F,
     rx: Receiver<Command>,
@@ -118,7 +134,7 @@ struct Worker<H, S, F> {
 impl<H: Hub, S: StateStore, F: Fn(Notice)> Worker<H, S, F> {
     /// Commands are read only between passes and during the Wi-Fi wait: those sent while a
     /// batch is in flight wait in the channel, so `record_local` never runs between
-    /// `take_batch` and the adoption of its reply.
+    /// taking a batch and the adoption of its reply.
     fn run(&mut self) {
         while let Ok(cmd) = self.rx.recv() {
             let mut next = self.handle(cmd);
@@ -138,8 +154,8 @@ impl<H: Hub, S: StateStore, F: Fn(Notice)> Worker<H, S, F> {
         match cmd {
             Command::Sync { online } => return Some(online),
             Command::NetUp => {}
-            Command::SetOpen(id) => self.open = id,
             Command::Snapshot(docs) => {
+                let docs: Vec<LocalDoc> = docs.iter().map(|d| self.local_doc(d)).collect();
                 record_local(&mut self.state, &docs);
                 self.save();
             }
@@ -185,8 +201,11 @@ impl<H: Hub, S: StateStore, F: Fn(Notice)> Worker<H, S, F> {
     }
 
     fn post(&mut self) {
-        let held = self.held();
-        let batch = take_batch(&self.state, &held);
+        let held = self.state.manifest.as_ref().map(|m| self.held(m)).unwrap_or_default();
+        let batch = Batch {
+            updates: self.state.queue.clone(),
+            held: held.clone(),
+        };
         let reply = match self.hub.sync(&batch) {
             Ok(r) => r,
             Err(HubError::Unauthorized) => {
@@ -197,34 +216,45 @@ impl<H: Hub, S: StateStore, F: Fn(Notice)> Worker<H, S, F> {
             }
         };
         let sent: Vec<String> = batch.updates.into_iter().map(|u| u.id).collect();
+        // A failed download is fetched next time; until then its document is not adopted.
+        for (id, version) in downloads(&reply, &held, self.open().as_deref()) {
+            self.download(&id, &version);
+        }
+        let held = self.held(&reply);
         let manifest = reply.clone();
-        let mut plan = adopt(&mut self.state, &sent, reply, &held, self.open.as_deref());
+        // Read last: a document opened during the downloads is still deferred.
+        let open = self.open();
+        let plan = adopt(&mut self.state, &sent, reply, &held, open.as_deref());
         self.save();
-        // Only files actually on disk reach Plato; the others are fetched next time.
-        plan.download
-            .retain(|(id, version)| self.download(id, version));
+        let plan = NativePlan {
+            apply_status: plan.apply_status,
+            apply_position: plan
+                .apply_position
+                .iter()
+                .filter_map(|(id, pos)| {
+                    let version = &manifest.documents.iter().find(|d| &d.id == id)?.file;
+                    let (offset, pages) = self.positions.to_native(id, version, pos)?;
+                    Some((id.clone(), offset, pages))
+                })
+                .collect(),
+        };
         (self.notify)(Notice::Applied(plan, manifest));
         let at = chrono::Local::now().format("%-H h %M").to_string();
         self.finish(SyncResult::Ok, StatusLine::SyncedAt(at));
     }
 
     /// Downloads to a `.part` file renamed once complete; a failure is fetched next time.
-    fn download(&self, id: &str, version: &str) -> bool {
+    fn download(&self, id: &str, version: &str) {
         let name = self.dir.join(file_name(id, version));
         let mut part = name.clone().into_os_string();
         part.push(".part");
-        let ok = self.hub.fetch(version, part.as_ref()).is_ok() && fs::rename(&part, &name).is_ok();
-        if !ok {
+        if self.hub.fetch(version, part.as_ref()).is_err() || fs::rename(&part, &name).is_err() {
             let _ = fs::remove_file(&part);
         }
-        ok
     }
 
-    /// The documents of the last manifest whose file is in the library directory.
-    fn held(&self) -> BTreeMap<String, String> {
-        let Some(m) = &self.state.manifest else {
-            return BTreeMap::new();
-        };
+    /// The documents of `m` whose file is in the library directory.
+    fn held(&self, m: &Reply) -> BTreeMap<String, String> {
         m.documents
             .iter()
             .filter(|d| self.dir.join(file_name(&d.id, &d.file)).exists())
@@ -232,6 +262,32 @@ impl<H: Hub, S: StateStore, F: Fn(Notice)> Worker<H, S, F> {
             .collect()
     }
 
+    /// `d` with a protocol position.
+    fn local_doc(&mut self, d: &NativeDoc) -> LocalDoc {
+        let server = self
+            .state
+            .manifest
+            .as_ref()
+            .and_then(|m| m.documents.iter().find(|s| s.id == d.id))
+            .map(|s| &s.state.position);
+        let position = match (d.status, d.offset) {
+            (LocalStatus::Reading, Some(offset)) => {
+                self.positions.to_protocol(&d.id, &d.version, offset, server)
+            }
+            _ => None,
+        };
+        LocalDoc {
+            id: d.id.clone(),
+            status: d.status,
+            position,
+        }
+    }
+
+    fn open(&self) -> Option<String> {
+        self.open.lock().unwrap().clone()
+    }
+
+    /// Records the outcome (read by tools/e2e) and shows it.
     fn finish(&mut self, result: SyncResult, status: StatusLine) {
         self.state.last_sync = Some(SyncOutcome {
             at: chrono::Local::now().to_rfc3339(),
@@ -248,10 +304,54 @@ impl<H: Hub, S: StateStore, F: Fn(Notice)> Worker<H, S, F> {
     }
 }
 
+/// Converts positions with the documents' files in `dir`.
+struct Positions {
+    dir: PathBuf,
+    /// The positions last converted or applied, by (document ID, file version):
+    /// (native offset, protocol position). Spares opening the EPUB while the offset is
+    /// unchanged, and reads an applied server position back exactly.
+    memo: HashMap<(String, String), (usize, Position)>,
+}
+
+impl Positions {
+    /// `server`: the document's server position, reported as is while Plato is still there.
+    fn to_protocol(
+        &mut self,
+        id: &str,
+        version: &str,
+        offset: usize,
+        server: Option<&Position>,
+    ) -> Option<Position> {
+        let key = (id.to_string(), version.to_string());
+        if let Some((o, pos)) = self.memo.get(&key) {
+            if *o == offset {
+                return Some(pos.clone());
+            }
+        }
+        // Byte offsets don't depend on the layout: the default one will do.
+        let mut doc = EpubDocument::new(self.dir.join(file_name(id, version))).ok()?;
+        let pos = server
+            .filter(|s| s.file == version && epub::to_native(&mut doc, s) == Some(offset))
+            .cloned()
+            .or_else(|| epub::to_protocol(&mut doc, version, offset))?;
+        self.memo.insert(key, (offset, pos.clone()));
+        Some(pos)
+    }
+
+    /// (native offset, pages count) of `pos`. The shelf's progress is offset / pages count,
+    /// both in bytes for an EPUB.
+    fn to_native(&mut self, id: &str, version: &str, pos: &Position) -> Option<(usize, usize)> {
+        let mut doc = EpubDocument::new(self.dir.join(file_name(id, version))).ok()?;
+        let offset = epub::to_native(&mut doc, pos)?;
+        let key = (id.to_string(), version.to_string());
+        self.memo.insert(key, (offset, pos.clone()));
+        Some((offset, doc.pages_count()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reader_hub::adapters::wire::parse_reply;
     use crate::reader_hub::domain::fixtures::*;
     use crate::reader_hub::domain::ports::HubError;
     use crate::reader_hub::domain::queue::record_local;
@@ -263,11 +363,7 @@ mod tests {
     use std::sync::mpsc::{self, Receiver};
     use std::sync::{Arc, Mutex};
 
-    const FIXTURE: &str = include_str!("../../tests/fixtures/reader_hub/manifest.json");
-
-    fn fixture() -> Reply {
-        parse_reply(FIXTURE.as_bytes()).unwrap()
-    }
+    use crate::reader_hub::test_support::{manifest as fixture, TempDir, ARTICLE};
 
     #[derive(Default)]
     struct FakeHub {
@@ -319,20 +415,22 @@ mod tests {
         notices: Receiver<Notice>,
         hub: Arc<FakeHub>,
         store: Arc<Mutex<ClientState>>,
-        dir: PathBuf,
+        open: Open,
+        dir: TempDir,
     }
 
     fn rig(name: &str, state: ClientState, wait: Duration, hub: FakeHub) -> Rig {
-        let dir = std::env::temp_dir().join(format!("reader-hub-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = TempDir::new(name);
         let hub = Arc::new(hub);
         let store = Arc::new(Mutex::new(state));
         let (ntx, notices) = mpsc::channel();
         let fake = hub.clone();
+        let open = Open::default();
         let tx = spawn_with(
             move || fake,
             store.clone(),
-            dir.clone(),
+            dir.to_path_buf(),
+            open.clone(),
             wait,
             move |n| {
                 let _ = ntx.send(n);
@@ -343,6 +441,7 @@ mod tests {
             notices,
             hub,
             store,
+            open,
             dir,
         }
     }
@@ -353,7 +452,7 @@ mod tests {
         }
 
         /// Stops the worker once it is idle; returns every notice it sent.
-        fn finish(self) -> (Vec<Notice>, ClientState, Arc<FakeHub>, PathBuf) {
+        fn finish(self) -> (Vec<Notice>, ClientState, Arc<FakeHub>, TempDir) {
             drop(self.tx);
             let notices = self.notices.iter().collect();
             let state = self.store.lock().unwrap().clone();
@@ -374,7 +473,7 @@ mod tests {
             .collect()
     }
 
-    fn plans(notices: &[Notice]) -> Vec<Plan> {
+    fn plans(notices: &[Notice]) -> Vec<NativePlan> {
         notices
             .iter()
             .filter_map(|n| match n {
@@ -382,6 +481,61 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Doc "d" (file "v1") as Plato reads it.
+    fn native(status: LocalStatus, offset: Option<usize>) -> Vec<NativeDoc> {
+        vec![NativeDoc {
+            id: "d".into(),
+            version: "v1".into(),
+            status,
+            offset,
+        }]
+    }
+
+    /// The protocol position of `offset` in `ARTICLE`.
+    fn article_at(offset: usize) -> Position {
+        epub::to_protocol(&mut EpubDocument::new(ARTICLE).unwrap(), "v1", offset).unwrap()
+    }
+
+    #[test]
+    fn positions_convert_with_the_file() {
+        let dir = TempDir::new("positions");
+        fs::copy(ARTICLE, dir.join("d1-v1.epub")).unwrap();
+        let mut p = Positions {
+            dir: dir.to_path_buf(),
+            memo: HashMap::new(),
+        };
+        let at = p.to_protocol("d1", "v1", 900, None).unwrap();
+        assert_eq!(at, article_at(900));
+        assert!(at.fraction > 0.0);
+
+        // Same offset: the EPUB isn't opened again.
+        fs::remove_file(dir.join("d1-v1.epub")).unwrap();
+        assert_eq!(p.to_protocol("d1", "v1", 900, None), Some(at));
+        assert_eq!(p.to_protocol("d1", "v1", 901, None), None);
+
+        // An applied position reads back exactly, not requantized: nothing to send back.
+        fs::copy(ARTICLE, dir.join("d1-v1.epub")).unwrap();
+        let server = Position {
+            format: 1,
+            file: "v1".into(),
+            spine: 0,
+            fraction: 0.4321,
+            approximate: false,
+        };
+        let (offset, pages) = p.to_native("d1", "v1", &server).unwrap();
+        assert_eq!(pages, EpubDocument::new(ARTICLE).unwrap().pages_count());
+        assert_eq!(p.to_protocol("d1", "v1", offset, None), Some(server.clone()));
+
+        // Nothing memoized (after a restart): Plato still at the server's position reports it.
+        let mut fresh = Positions {
+            dir: dir.to_path_buf(),
+            memo: HashMap::new(),
+        };
+        assert_eq!(fresh.to_protocol("d1", "v1", offset, Some(&server)), Some(server.clone()));
+        let other = Position { file: "v0".into(), ..server };
+        assert_ne!(fresh.to_protocol("d1", "v1", offset + 1, Some(&other)), Some(other));
     }
 
     const ONLINE: Command = Command::Sync { online: true };
@@ -418,7 +572,7 @@ mod tests {
     #[test]
     fn worker_posts_queue_and_applies_reply() {
         let r = rig("posts", reading(), WIFI_WAIT, FakeHub::default());
-        r.send(Command::Snapshot(local(LocalStatus::Finished, Some(0.1))));
+        r.send(Command::Snapshot(native(LocalStatus::Finished, None)));
         r.send(ONLINE);
         let (notices, state, hub, dir) = r.finish();
 
@@ -434,12 +588,8 @@ mod tests {
             Notice::Applied(p, m) => Some((p.clone(), m.clone())),
             _ => None,
         });
-        let (plan, manifest) = plan.expect("Applied notice");
+        let (_, manifest) = plan.expect("Applied notice");
         assert_eq!(manifest, fixture());
-        assert_eq!(
-            plan.download,
-            vec![("d1".into(), "v1".into()), ("d2".into(), "v2".into())]
-        );
         assert_eq!(
             fs::read_to_string(dir.join("d1-v1.epub")).unwrap(),
             "epub v1"
@@ -450,7 +600,6 @@ mod tests {
         );
         assert_eq!(statuses(&notices), vec![StatusLine::Syncing, synced()]);
         assert!(!notices.iter().any(|n| matches!(n, Notice::WantWifi(_))));
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -463,7 +612,7 @@ mod tests {
         let before = queued();
         let r = rig("truncated", before.clone(), WIFI_WAIT, hub);
         r.send(ONLINE);
-        let (notices, state, _, dir) = r.finish();
+        let (notices, state, _, _dir) = r.finish();
         assert_eq!(state.queue, before.queue);
         assert_eq!(state.docs, before.docs);
         assert_eq!(
@@ -471,7 +620,6 @@ mod tests {
             vec![StatusLine::Syncing, StatusLine::Unreachable]
         );
         assert!(!notices.iter().any(|n| matches!(n, Notice::Applied(..))));
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -484,13 +632,12 @@ mod tests {
         let before = queued();
         let r = rig("unauthorized", before.clone(), WIFI_WAIT, hub);
         r.send(ONLINE);
-        let (notices, state, _, dir) = r.finish();
+        let (notices, state, _, _dir) = r.finish();
         assert_eq!(state.queue, before.queue);
         assert_eq!(
             statuses(&notices),
             vec![StatusLine::Syncing, StatusLine::Unauthorized]
         );
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -519,11 +666,10 @@ mod tests {
                 Notice::WantWifi(false),
             ]
         );
-        let (rest, state, hub, dir) = r.finish();
+        let (rest, state, hub, _dir) = r.finish();
         assert!(rest.is_empty());
         assert!(hub.sent.lock().unwrap().is_empty());
         assert_eq!(state.queue.len(), 1);
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -531,12 +677,11 @@ mod tests {
         let r = rig("netup", queued(), WIFI_WAIT, FakeHub::default());
         r.send(OFFLINE);
         r.send(Command::NetUp);
-        let (notices, state, _, dir) = r.finish();
+        let (notices, state, _, _dir) = r.finish();
         assert_eq!(notices[1], Notice::WantWifi(true));
         assert_eq!(notices.last(), Some(&Notice::WantWifi(false)));
         assert_eq!(statuses(&notices), vec![StatusLine::Syncing, synced()]);
         assert!(state.queue.is_empty());
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -552,10 +697,11 @@ mod tests {
         assert_eq!(sent.len(), 2);
         assert!(sent[0].held.is_empty());
         assert_eq!(sent[1].held, [("d1".to_string(), "v1".to_string())].into());
-        assert_eq!(
-            plans(&notices)[1].download,
-            vec![("d2".into(), "v2".into())]
-        );
+        // d2, being read elsewhere, gets its state once its file is in.
+        let plans = plans(&notices);
+        assert!(plans[0].apply_status.iter().all(|(id, _)| id != "d2"));
+        assert!(plans[0].apply_position.iter().all(|(id, ..)| id != "d2"));
+        assert_eq!(plans[1].apply_status, vec![("d2".into(), LocalStatus::Reading)]);
         assert_eq!(
             fs::read_to_string(dir.join("d2-v2.epub")).unwrap(),
             "epub v2"
@@ -568,7 +714,6 @@ mod tests {
             names,
             ["d1-v1.epub".to_string(), "d2-v2.epub".to_string()].into()
         );
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -581,11 +726,6 @@ mod tests {
         assert!(dir.join("d1-v1.epub").exists());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no .part, no d2");
         assert_eq!(statuses(&notices), vec![StatusLine::Syncing, synced()]);
-        assert_eq!(
-            plans(&notices)[0].download,
-            vec![("d1".into(), "v1".into())]
-        );
-        fs::remove_dir_all(dir).unwrap();
     }
 
     fn gated() -> (FakeHub, Receiver<()>, Sender<()>) {
@@ -616,10 +756,9 @@ mod tests {
         release.send(()).unwrap();
         entered.recv().unwrap();
         drop(release);
-        let (notices, _, hub, dir) = r.finish();
+        let (notices, _, hub, _dir) = r.finish();
         assert_eq!(hub.sent.lock().unwrap().len(), 2);
         assert!(!notices.iter().any(|n| matches!(n, Notice::WantWifi(_))));
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -627,8 +766,11 @@ mod tests {
         let (hub, entered, release) = gated();
         let mut s = reading();
         s.docs.get_mut("d").unwrap().last_write_id = "w0".into();
+        // Holds d's file: not downloaded again.
+        s.manifest = Some(manifest(vec![doc("d", server_state(1, "reading", 0.1, 3, "w0"))]));
         let r = rig("snapshot", s, WIFI_WAIT, hub);
-        r.send(Command::Snapshot(local(LocalStatus::Reading, Some(0.4))));
+        fs::copy(ARTICLE, r.dir.join("d-v1.epub")).unwrap();
+        r.send(Command::Snapshot(native(LocalStatus::Reading, Some(900))));
         r.send(ONLINE);
         entered.recv().unwrap();
         let in_flight = r.hub.sent.lock().unwrap()[0].updates[0].id.clone();
@@ -637,24 +779,40 @@ mod tests {
             server_state(1, "reading", 0.4, 4, &in_flight),
         )]);
         r.hub.replies.lock().unwrap().push_back(Ok(reply));
-        r.send(Command::Snapshot(local(LocalStatus::Reading, Some(0.5))));
+        r.send(Command::Snapshot(native(LocalStatus::Reading, Some(1500))));
         release.send(()).unwrap();
         drop(release);
-        let (_, state, hub, dir) = r.finish();
+        let (_, state, hub, _dir) = r.finish();
 
         let sent = hub.sent.lock().unwrap().clone();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].updates.len(), 1);
-        assert_eq!(sent[0].updates[0].position, Some(pos(0.4)));
+        assert_eq!(sent[0].updates[0].position, Some(article_at(900)));
         // Recorded after the reply: a new update on top of the adopted write.
         assert_eq!(state.queue.len(), 1);
         let u = &state.queue[0];
-        assert_eq!(u.position, Some(pos(0.5)));
+        assert_eq!(u.position, Some(article_at(1500)));
         assert_eq!(
             (u.base_rev, u.prev_write_id.as_str()),
             (4, in_flight.as_str())
         );
-        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn document_opened_during_sync_is_deferred() {
+        let (hub, entered, release) = gated();
+        let r = rig("opened", ClientState::default(), WIFI_WAIT, hub);
+        r.send(ONLINE);
+        entered.recv().unwrap();
+        *r.open.lock().unwrap() = Some("d2".into());
+        release.send(()).unwrap();
+        drop(release);
+        let (notices, state, _, dir) = r.finish();
+        assert!(!dir.join("d2-v2.epub").exists());
+        let plan = &plans(&notices)[0];
+        assert!(plan.apply_status.iter().all(|(id, _)| id != "d2"));
+        assert!(plan.apply_position.iter().all(|(id, ..)| id != "d2"));
+        assert_eq!(state.docs.get("d2").and_then(|d| d.adopted.as_ref()), None);
     }
 
     #[test]
@@ -665,11 +823,10 @@ mod tests {
             WIFI_WAIT,
             FakeHub::default(),
         );
-        r.send(Command::SetOpen(Some("d2".into())));
+        *r.open.lock().unwrap() = Some("d2".into());
         r.send(ONLINE);
         let (_, _, _, dir) = r.finish();
         assert!(dir.join("d1-v1.epub").exists());
         assert!(!dir.join("d2-v2.epub").exists());
-        fs::remove_dir_all(dir).unwrap();
     }
 }

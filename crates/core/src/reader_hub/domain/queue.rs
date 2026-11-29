@@ -1,9 +1,8 @@
 //! Turning local reading-state changes into queued updates.
 
 use super::types::{
-    Batch, ClientState, DocState, Kind, LocalDoc, LocalSnapshot, LocalStatus, Position, Update,
+    ClientState, DocState, Kind, LocalDoc, LocalSnapshot, LocalStatus, Position, Update,
 };
-use std::collections::BTreeMap;
 
 /// Queues the updates that bring the server to Plato's view of `docs`.
 pub fn record_local(state: &mut ClientState, docs: &[LocalDoc]) {
@@ -23,6 +22,8 @@ pub fn record_local(state: &mut ClientState, docs: &[LocalDoc]) {
             // The server records the unread as the position's last write.
             d.last_write_id = u.id.clone();
             d.pending_cycle_token = Some(token);
+            // The unread restarts the position from the start: any position Plato reports (it
+            // rewinds a finished document, `plato::rewind_if_finished`) is sent after it.
             d.local.position = None;
             state.queue.push(u);
         }
@@ -48,13 +49,6 @@ pub fn record_local(state: &mut ClientState, docs: &[LocalDoc]) {
             status: l.status,
             position: l.position.clone().filter(|_| l.status != LocalStatus::New),
         };
-    }
-}
-
-pub fn take_batch(state: &ClientState, held: &BTreeMap<String, String>) -> Batch {
-    Batch {
-        updates: state.queue.clone(),
-        held: held.clone(),
     }
 }
 
@@ -118,6 +112,27 @@ mod tests {
         assert_eq!(set.kind, Kind::SetPosition);
         assert_eq!(set.cycle, None);
         assert_eq!(set.cycle_token.as_ref(), Some(&token));
+    }
+
+    #[test]
+    fn reading_a_finished_document_sends_its_new_cycle_position() {
+        let kinds = |s: &ClientState| s.queue.iter().map(|u| u.kind.clone()).collect::<Vec<_>>();
+        // Mark As > Reading: Plato rewound it, the start follows the unread in its cycle.
+        let mut s = reading();
+        record_local(&mut s, &local(LocalStatus::Finished, None));
+        record_local(&mut s, &local(LocalStatus::Reading, Some(0.0)));
+        assert_eq!(kinds(&s), vec![Kind::MarkRead, Kind::MarkUnread, Kind::SetPosition]);
+        assert_eq!(s.queue[2].position, Some(pos(0.0)));
+        assert_eq!(s.queue[2].cycle_token, s.queue[1].new_cycle_token);
+        record_local(&mut s, &local(LocalStatus::Reading, Some(0.0)));
+        assert_eq!(s.queue.len(), 3);
+
+        // Reopened in the reader and read a few pages: that position is sent, not dropped.
+        let mut s = reading();
+        record_local(&mut s, &local(LocalStatus::Finished, None));
+        record_local(&mut s, &local(LocalStatus::Reading, Some(0.3)));
+        assert_eq!(kinds(&s), vec![Kind::MarkRead, Kind::MarkUnread, Kind::SetPosition]);
+        assert_eq!(s.queue[2].position, Some(pos(0.3)));
     }
 
     #[test]

@@ -98,6 +98,7 @@ pub struct ClientState {
     pub docs: BTreeMap<String, DocState>,
     pub tokens: BTreeMap<String, i64>,
     pub manifest: Option<Reply>,
+    /// Read by tools/e2e to wait for a sync.
     pub last_sync: Option<SyncOutcome>,
 }
 
@@ -145,17 +146,29 @@ pub struct LocalDoc {
     pub id: String,
     pub status: LocalStatus,
     pub position: Option<Position>,
-    pub open: bool,
+}
+
+/// A `LocalDoc` as Plato reads it: its position is the native one, a byte offset into the
+/// file `version`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NativeDoc {
+    pub id: String,
+    pub version: String,
+    pub status: LocalStatus,
+    pub offset: Option<usize>,
+}
+
+/// A `Plan` as Plato applies it, its positions converted to native ones.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct NativePlan {
+    pub apply_status: Vec<(String, LocalStatus)>,
+    /// (document ID, byte offset, pages count)
+    pub apply_position: Vec<(String, usize, usize)>,
 }
 
 /// What Plato must do after a reply was adopted.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Plan {
-    /// (document ID, file version)
-    pub download: Vec<(String, String)>,
-    pub delete: Vec<String>,
     pub apply_status: Vec<(String, LocalStatus)>,
     pub apply_position: Vec<(String, Position)>,
-    /// Open documents whose position changed on the server: offer the jump.
-    pub deferred: Vec<String>,
 }

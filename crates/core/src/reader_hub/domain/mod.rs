@@ -94,7 +94,6 @@ pub(crate) mod fixtures {
             id: "d".into(),
             status,
             position: fraction.map(pos),
-            open: false,
         }]
     }
 

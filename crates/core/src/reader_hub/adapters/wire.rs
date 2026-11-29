@@ -1,8 +1,7 @@
 //! JSON exchanged with reader-hub; field names match the server's `wire.go`.
 
-use crate::reader_hub::domain::adopt::adopt;
 use crate::reader_hub::domain::ports::{Hub, HubError};
-use crate::reader_hub::domain::types::{self as domain, Batch, ClientState, Plan, Reply};
+use crate::reader_hub::domain::types::{self as domain, Batch, Reply};
 use reqwest::blocking::{Client, Response};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -101,51 +100,42 @@ pub struct State {
     pub position_write_id: String,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum ReplyError {
-    Malformed,
-    Incomplete,
-}
-
-/// Parses a sync reply, refusing truncated or partial manifests.
-pub fn parse_reply(body: &[u8]) -> Result<Reply, ReplyError> {
-    let m: Manifest = serde_json::from_slice(body).map_err(|_| ReplyError::Malformed)?;
+/// Parses a sync reply, refusing truncated, partial or malformed manifests.
+pub fn parse_reply(body: &[u8]) -> Result<Reply, HubError> {
+    let m: Manifest = serde_json::from_slice(body).map_err(|_| HubError::Incomplete)?;
     if !m.complete || m.documents.len() != m.count {
-        return Err(ReplyError::Incomplete);
+        return Err(HubError::Incomplete);
     }
     Ok(m.into())
 }
 
-/// Parses then adopts a reply; a reply that does not parse changes nothing.
-pub fn apply_reply(
-    state: &mut ClientState,
-    sent: &[String],
-    body: &[u8],
-    held: &BTreeMap<String, String>,
-    open: Option<&str>,
-) -> Result<Plan, ReplyError> {
-    let reply = parse_reply(body)?;
-    Ok(adopt(state, sent, reply, held, open))
-}
-
 /// The reader-hub server over HTTP.
 pub struct HttpHub {
-    client: Client,
+    /// None if it could not be built: every call is then Unreachable.
+    client: Option<Client>,
     url: String,
     token: String,
 }
 
 impl HttpHub {
     pub fn new(url: &str, token: &str) -> Self {
+        // ponytail: one 30 s timeout covers downloads too; split it if big files time out.
+        let client = Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .inspect_err(|e| eprintln!("reader-hub: can't build the HTTP client: {e}"))
+            .ok();
         HttpHub {
-            // ponytail: one 30 s timeout covers downloads too; split it if big files time out.
-            client: Client::builder()
-                .timeout(std::time::Duration::from_secs(30))
-                .build()
-                .expect("HTTP client"),
+            client,
             url: url.trim_end_matches('/').to_string(),
             token: token.to_string(),
         }
+    }
+}
+
+impl HttpHub {
+    fn client(&self) -> Result<&Client, HubError> {
+        self.client.as_ref().ok_or(HubError::Unreachable)
     }
 }
 
@@ -162,18 +152,18 @@ fn checked(r: reqwest::Result<Response>) -> Result<Response, HubError> {
 impl Hub for HttpHub {
     fn sync(&self, batch: &Batch) -> Result<Reply, HubError> {
         let r = self
-            .client
+            .client()?
             .post(format!("{}/api/v1/sync", self.url))
             .bearer_auth(&self.token)
             .json(&SyncRequest::from(batch))
             .send();
         let body = checked(r)?.bytes().map_err(|_| HubError::Unreachable)?;
-        parse_reply(&body).map_err(|_| HubError::Incomplete)
+        parse_reply(&body)
     }
 
     fn fetch(&self, version: &str, dest: &Path) -> Result<(), HubError> {
         let r = self
-            .client
+            .client()?
             .get(format!("{}/api/v1/files/{}", self.url, version))
             .bearer_auth(&self.token)
             .send();
@@ -311,10 +301,7 @@ impl From<Document> for domain::ServerDoc {
 mod tests {
     use super::*;
     use crate::reader_hub::domain::fixtures::*;
-    use crate::reader_hub::domain::queue::record_local;
-    use crate::reader_hub::domain::types::LocalStatus;
-
-    const FIXTURE: &str = include_str!("../../../tests/fixtures/reader_hub/manifest.json");
+    use crate::reader_hub::test_support::{manifest, TempDir, MANIFEST as FIXTURE};
 
     #[test]
     fn manifest_fixture_round_trips() {
@@ -332,15 +319,15 @@ mod tests {
         let not_complete = FIXTURE.replace("\"complete\":true", "\"complete\":false");
         assert_eq!(
             parse_reply(not_complete.as_bytes()),
-            Err(ReplyError::Incomplete)
+            Err(HubError::Incomplete)
         );
         let bad_count = FIXTURE.replace("\"count\":2", "\"count\":3");
         assert_eq!(
             parse_reply(bad_count.as_bytes()),
-            Err(ReplyError::Incomplete)
+            Err(HubError::Incomplete)
         );
         let half = &FIXTURE.as_bytes()[..FIXTURE.len() / 2];
-        assert_eq!(parse_reply(half), Err(ReplyError::Malformed));
+        assert_eq!(parse_reply(half), Err(HubError::Incomplete));
     }
 
     #[test]
@@ -362,23 +349,6 @@ mod tests {
         assert_eq!(o["kind"], "mark_unread");
         assert_eq!(o["cycle_token"], "t");
         assert_eq!(o["new_cycle_token"], "n");
-    }
-
-    #[test]
-    fn truncated_reply_changes_nothing() {
-        let mut s = reading();
-        record_local(&mut s, &local(LocalStatus::Finished, Some(0.1)));
-        let before = s.clone();
-        let sent = ids(&s);
-        let body = FIXTURE;
-        let half = &body.as_bytes()[..body.len() / 2];
-        assert_eq!(
-            apply_reply(&mut s, &sent, half, &held(), None),
-            Err(ReplyError::Malformed)
-        );
-        assert_eq!(s, before);
-        assert!(apply_reply(&mut s, &sent, body.as_bytes(), &held(), None).is_ok());
-        assert!(s.queue.is_empty());
     }
 
     #[test]
@@ -507,7 +477,7 @@ mod tests {
     fn http_sync_posts_batch_with_bearer() {
         let (url, req) = serve(http("200 OK", FIXTURE));
         let reply = HttpHub::new(&url, "tok").sync(&batch()).unwrap();
-        assert_eq!(reply, parse_reply(FIXTURE.as_bytes()).unwrap());
+        assert_eq!(reply, manifest());
         let req = req.recv().unwrap();
         assert!(req.starts_with("POST /api/v1/sync HTTP/1.1\r\n"), "{req}");
         assert!(req
@@ -545,8 +515,7 @@ mod tests {
 
     #[test]
     fn http_fetch_downloads_or_fails_on_cut_body() {
-        let dir = std::env::temp_dir().join(format!("reader-hub-fetch-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TempDir::new("fetch");
         let dest = dir.join("f.part");
 
         let (url, req) = serve(http("200 OK", "epub bytes"));
@@ -568,6 +537,5 @@ mod tests {
             HttpHub::new(&url, "t").fetch("v1", &dest),
             Err(HubError::Unreachable)
         );
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

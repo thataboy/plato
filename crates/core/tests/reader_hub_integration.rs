@@ -14,8 +14,13 @@
 //! test may leave its bookmark in the library: restart the stack (`down.sh`, then `up.sh`) for a
 //! clean one.
 
-use plato_core::reader_hub::domain::types::{LocalDoc, LocalStatus, Plan, Position, Reply};
-use plato_core::reader_hub::worker::{file_name, spawn, Command, Notice, StatusLine};
+use plato_core::document::epub::EpubDocument;
+use plato_core::reader_hub::adapters::epub::{to_native, to_protocol};
+use plato_core::reader_hub::domain::types::{
+    LocalStatus, NativeDoc, NativePlan as Plan, Position, Reply,
+};
+use plato_core::reader_hub::domain::file_name;
+use plato_core::reader_hub::worker::{spawn, Command, Notice, StatusLine};
 use plato_core::settings::ReaderHubSettings;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
@@ -131,7 +136,7 @@ impl Device {
             library_path: dir.clone(),
         };
         let (notices, rx) = mpsc::channel();
-        let tx = spawn(settings, move |n| {
+        let tx = spawn(settings, Default::default(), move |n| {
             let _ = notices.send(n);
         });
         Device { dir, tx, rx }
@@ -171,12 +176,18 @@ impl Device {
         }
     }
 
-    fn record(&self, id: &str, status: LocalStatus, position: Option<Position>) {
-        let doc = LocalDoc {
+    fn epub(&self, id: &str, version: &str) -> EpubDocument {
+        EpubDocument::new(self.dir.join(file_name(id, version))).unwrap()
+    }
+
+    /// Records Plato's state of the file `version`, at `position` if any.
+    fn record(&self, id: &str, version: &str, status: LocalStatus, position: Option<Position>) {
+        let offset = position.map(|p| to_native(&mut self.epub(id, version), &p).unwrap());
+        let doc = NativeDoc {
             id: id.to_string(),
+            version: version.to_string(),
             status,
-            position,
-            open: false,
+            offset,
         };
         self.tx.send(Command::Snapshot(vec![doc])).unwrap();
     }
@@ -216,13 +227,12 @@ impl Drop for Device {
 fn first_sync_downloads_the_library() {
     let Some(stack) = stack() else { return };
     let device = Device::new(&stack, "first");
-    let (plan, reply) = device.sync();
+    let (_, reply) = device.sync();
     // A failed earlier test may have left its bookmark: check the seeded articles, not a count.
     let titles: Vec<&str> = reply.documents.iter().map(|d| d.title.as_str()).collect();
     for seeded in SEEDED {
         assert!(titles.contains(&seeded), "{seeded} missing from {titles:?}");
     }
-    assert_eq!(plan.download.len(), reply.documents.len());
     for d in &reply.documents {
         let size = fs::metadata(device.dir.join(file_name(&d.id, &d.file)))
             .unwrap()
@@ -236,8 +246,8 @@ fn first_sync_downloads_the_library() {
 fn finishing_archives_in_readeck() {
     let Some(stack) = stack() else { return };
     let device = Device::new(&stack, "finish");
-    let (bookmark, id, _) = device.add(&stack, "lighthouse.html");
-    device.record(&id, LocalStatus::Finished, None);
+    let (bookmark, id, file) = device.add(&stack, "lighthouse.html");
+    device.record(&id, &file, LocalStatus::Finished, None);
     device.sync();
     stack.wait_bookmark(&bookmark, "the bookmark archived", |b| {
         b["is_archived"] == true
@@ -252,14 +262,14 @@ fn finishing_archives_in_readeck() {
 fn readeck_progress_reaches_the_device() {
     let Some(stack) = stack() else { return };
     let device = Device::new(&stack, "progress");
-    let (bookmark, id, _) = device.add(&stack, "orchard.html");
+    let (bookmark, id, file) = device.add(&stack, "orchard.html");
     stack.readeck(&["progress", &bookmark, "60"]);
     let (plan, _) = device.sync_until("the new position", |p, _| {
-        p.apply_position.iter().any(|(d, _)| *d == id)
+        p.apply_position.iter().any(|(d, ..)| *d == id)
     });
-    let (_, pos) = plan.apply_position.iter().find(|(d, _)| *d == id).unwrap();
-    assert!((pos.fraction - 0.6).abs() < 0.001, "{pos:?}");
-    assert!(pos.approximate);
+    let &(_, offset, _) = plan.apply_position.iter().find(|(d, ..)| *d == id).unwrap();
+    let pos = to_protocol(&mut device.epub(&id, &file), &file, offset).unwrap();
+    assert!((pos.fraction - 0.6).abs() < 0.01, "{pos:?}");
     device.retire(&stack, &bookmark, &id);
 }
 
@@ -270,7 +280,10 @@ fn archived_in_readeck_is_deleted() {
     let device = Device::new(&stack, "archive");
     let (bookmark, id, _) = device.add(&stack, "clockmaker.html");
     stack.readeck(&["archive", &bookmark]);
-    device.sync_until("the document deleted", |p, _| p.delete.contains(&id));
+    // Plato deletes what the reply no longer lists.
+    device.sync_until("the document unlisted", |_, r| {
+        r.documents.iter().all(|d| d.id != id)
+    });
 }
 
 #[test]
@@ -281,12 +294,12 @@ fn position_reaches_readeck() {
     let (bookmark, id, file) = device.add(&stack, "lighthouse.html");
     let half = Position {
         format: 1,
-        file,
+        file: file.clone(),
         spine: 0,
         fraction: 0.5,
         approximate: true,
     };
-    device.record(&id, LocalStatus::Reading, Some(half));
+    device.record(&id, &file, LocalStatus::Reading, Some(half));
     device.sync();
     stack.wait_bookmark(&bookmark, "read_progress 50", |b| b["read_progress"] == 50);
     device.retire(&stack, &bookmark, &id);

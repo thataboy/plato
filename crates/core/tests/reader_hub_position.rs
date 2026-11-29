@@ -83,6 +83,8 @@ mod reader_hub {
             let mut doc = open();
             let pos = Position { format: 1, file: "v1".into(), spine: 1, fraction: 0.5, approximate: true };
             assert_eq!(to_native(&mut doc, &pos), None);
+            let other_format = Position { format: 2, spine: 0, ..pos };
+            assert_eq!(to_native(&mut doc, &other_format), None);
             let size = doc.pages_count();
             assert_eq!(to_protocol(&mut doc, "v1", size), None);
         }

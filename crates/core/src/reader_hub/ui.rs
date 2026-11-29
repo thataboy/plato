@@ -3,15 +3,13 @@
 use super::adapters::plato;
 use super::adapters::store::{JsonFileStore, STATE_FILE};
 use super::domain::ports::StateStore;
-use super::domain::types::{LocalStatus, Reply};
+use super::domain::types::Reply;
 use super::worker::{self, Command, Notice, StatusLine};
 use crate::context::Context;
 use crate::library::Library;
-use crate::metadata::SortMethod;
+use crate::metadata::{SimpleStatus, SortMethod};
 use crate::settings::{LibraryMode, LibrarySettings, Settings};
 use crate::view::Event;
-use std::cell::RefCell;
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
@@ -23,16 +21,14 @@ pub struct Session {
     always_online: bool,
     status: Option<StatusLine>,
     manifest: Option<Reply>,
-    open: Option<String>,
-    /// Server statuses of the open document, set once it is closed.
-    deferred_status: BTreeMap<String, LocalStatus>,
-    positions: RefCell<plato::Positions>,
+    open: worker::Open,
     /// Wi-Fi was turned on for a sync: turn it back off after.
     wifi_ours: bool,
 }
 
-/// With `[reader-hub]`, declares its library, never saved to `Settings.toml`. Called right
-/// after loading the settings, so that a saved selection of that library stays valid.
+/// With `[reader-hub]`, declares its library, never saved to `Settings.toml`. Called by Plato
+/// and the emulator right after loading the settings, so that a saved selection of that
+/// library stays valid.
 pub fn declare_library(settings: &mut Settings) {
     let Some(rh) = &settings.reader_hub else { return };
     if !settings.libraries.iter().any(|l| l.path == rh.library_path) {
@@ -51,7 +47,6 @@ pub fn declare_library(settings: &mut Settings) {
 /// is selected.
 pub fn start(context: &mut Context, hub: &Sender<Event>, always_online: bool) {
     let Some(rh) = context.settings.reader_hub.clone() else { return };
-    declare_library(&mut context.settings);
     if let Err(e) = fs::create_dir_all(&rh.library_path) {
         eprintln!("reader-hub: can't create {}: {}", rh.library_path.display(), e);
     }
@@ -59,7 +54,8 @@ pub fn start(context: &mut Context, hub: &Sender<Event>, always_online: bool) {
     let manifest = JsonFileStore { path: rh.library_path.join(STATE_FILE) }.load().manifest;
     let hub = hub.clone();
     let library_path = rh.library_path.clone();
-    let tx = worker::spawn(rh, move |n| {
+    let open = worker::Open::default();
+    let tx = worker::spawn(rh, open.clone(), move |n| {
         hub.send(Event::ReaderHub(n)).ok();
     });
     context.reader_hub = Some(Session {
@@ -68,9 +64,7 @@ pub fn start(context: &mut Context, hub: &Sender<Event>, always_online: bool) {
         always_online,
         status: None,
         manifest,
-        open: None,
-        deferred_status: BTreeMap::new(),
-        positions: RefCell::default(),
+        open,
         wifi_ours: false,
     });
     library_loaded(context);
@@ -103,37 +97,36 @@ pub fn sync(context: &Context) {
 
 fn snapshot(s: &Session, library: &Library) {
     if let Some(m) = &s.manifest {
-        let docs = plato::local_docs(library, m, s.open.as_deref(), &mut s.positions.borrow_mut());
-        s.tx.send(Command::Snapshot(docs)).ok();
+        s.tx.send(Command::Snapshot(plato::local_docs(library, m))).ok();
     }
 }
 
 /// A reader opened the document at `path` (relative to the library).
 pub fn opened(context: &mut Context, path: &Path) {
     let id = active(context).and_then(|_| plato::document_id(&context.library, path));
-    if let (Some(s), Some(id)) = (context.reader_hub.as_mut(), id) {
-        s.open = Some(id.clone());
-        s.tx.send(Command::SetOpen(Some(id))).ok();
+    if let (Some(s), Some(id)) = (&context.reader_hub, id) {
+        *s.open.lock().unwrap() = Some(id);
     }
 }
 
 /// A reader closed, after saving its reading state to the library.
 pub fn reader_closed(context: &mut Context) {
-    let active = is_active(context);
-    let Some(s) = context.reader_hub.as_mut() else { return };
-    if s.open.take().is_some() {
-        s.tx.send(Command::SetOpen(None)).ok();
+    if let Some(s) = &context.reader_hub {
+        s.open.lock().unwrap().take();
     }
-    if let (true, Some(m)) = (active, &s.manifest) {
-        plato::apply_deferred(&mut context.library, m, &mut s.deferred_status);
-    }
-    s.deferred_status.clear();
     sync(context);
+}
+
+/// Before "Mark As": a reader-hub document leaving Finished restarts from the beginning.
+pub fn setting_status(context: &mut Context, path: &Path, status: SimpleStatus) {
+    if status != SimpleStatus::Finished && is_active(context) {
+        plato::rewind_if_finished(&mut context.library, path);
+    }
 }
 
 /// The device is about to sleep: record the open document's state, without syncing.
 pub fn suspending(context: &Context) {
-    if let Some(s) = active(context).filter(|s| s.open.is_some()) {
+    if let Some(s) = active(context).filter(|s| s.open.lock().unwrap().is_some()) {
         snapshot(s, &context.library);
     }
 }
@@ -167,15 +160,16 @@ pub fn on_notice(context: &mut Context, notice: &Notice) -> bool {
         Notice::WantWifi(_) => {}
         Notice::Applied(plan, manifest) => {
             s.manifest = Some(manifest.clone());
-            let open = s.open.as_deref();
-            let positions = s.positions.get_mut();
+            let open = s.open.lock().unwrap().clone();
+            let open = open.as_deref();
             if active {
-                plato::apply(&mut context.library, plan, manifest, open, positions, &mut s.deferred_status);
+                plato::apply(&mut context.library, plan, manifest, open);
+                context.library.flush();
                 return true;
             }
             match Library::new(&s.library_path, LibraryMode::Database) {
                 Ok(mut library) => {
-                    plato::apply(&mut library, plan, manifest, open, positions, &mut s.deferred_status);
+                    plato::apply(&mut library, plan, manifest, open);
                     library.flush();
                 }
                 Err(e) => eprintln!("reader-hub: can't load the library: {:#}", e),

@@ -21,7 +21,11 @@ pub fn to_protocol(doc: &mut EpubDocument, version: &str, offset: usize) -> Opti
     Some(Position { format: 1, file: version.to_string(), spine, fraction, approximate: true })
 }
 
+/// None for a position in another format than 1, the only one this client reads.
 pub fn to_native(doc: &mut EpubDocument, pos: &Position) -> Option<usize> {
+    if pos.format != 1 {
+        return None;
+    }
     let (start, source) = doc.spine_source(pos.spine)?;
     let units = text_units(&source);
     let Some(last) = units.len().checked_sub(1) else { return Some(start) };
