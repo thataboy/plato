@@ -20,7 +20,9 @@ pub const WIFI_WAIT: Duration = Duration::from_secs(45);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
-    Sync,
+    /// `online`: whether Wi-Fi is up when the sync is asked for.
+    Sync { online: bool },
+    /// Wi-Fi came up; only ends a running Wi-Fi wait.
     NetUp,
     /// Plato's current view of the reader-hub documents.
     Snapshot(Vec<LocalDoc>),
@@ -68,28 +70,21 @@ pub fn file_name(id: &str, version: &str) -> String {
 /// Starts the worker with the real server and state file.
 pub fn spawn(
     settings: ReaderHubSettings,
-    online: bool,
     notices: impl Fn(Notice) + Send + 'static,
 ) -> Sender<Command> {
-    let hub = HttpHub::new(&settings.url, &settings.token);
     let store = JsonFileStore {
         path: settings.library_path.join(STATE_FILE),
     };
-    spawn_with(
-        hub,
-        store,
-        settings.library_path,
-        online,
-        WIFI_WAIT,
-        notices,
-    )
+    let dir = settings.library_path.clone();
+    let hub = move || HttpHub::new(&settings.url, &settings.token);
+    spawn_with(hub, store, dir, WIFI_WAIT, notices)
 }
 
-pub(crate) fn spawn_with(
-    hub: impl Hub + Send + 'static,
+/// `hub` is built on the worker thread.
+pub(crate) fn spawn_with<H: Hub>(
+    hub: impl FnOnce() -> H + Send + 'static,
     store: impl StateStore + Send + 'static,
     dir: PathBuf,
-    online: bool,
     wifi_wait: Duration,
     notices: impl Fn(Notice) + Send + 'static,
 ) -> Sender<Command> {
@@ -100,11 +95,10 @@ pub(crate) fn spawn_with(
         }
         let mut w = Worker {
             state: store.load(),
-            hub,
+            hub: hub(),
             store,
             dir,
             open: None,
-            online,
             wifi_wait,
             notify: notices,
             rx,
@@ -120,7 +114,6 @@ struct Worker<H, S, F> {
     dir: PathBuf,
     state: ClientState,
     open: Option<String>,
-    online: bool,
     wifi_wait: Duration,
     notify: F,
     rx: Receiver<Command>,
@@ -132,34 +125,35 @@ impl<H: Hub, S: StateStore, F: Fn(Notice)> Worker<H, S, F> {
     /// `take_batch` and the adoption of its reply.
     fn run(&mut self) {
         while let Ok(cmd) = self.rx.recv() {
-            let mut again = self.handle(cmd);
-            while again {
-                self.sync();
-                // Syncs received meanwhile coalesce into one more pass.
-                again = false;
+            let mut next = self.handle(cmd);
+            while let Some(online) = next {
+                self.sync(online);
+                // Syncs received meanwhile coalesce into one more pass, with the latest online.
+                next = None;
                 while let Ok(cmd) = self.rx.try_recv() {
-                    again |= self.handle(cmd);
+                    next = self.handle(cmd).or(next);
                 }
             }
         }
     }
 
-    /// Applies a command; true if it asks for a sync.
-    fn handle(&mut self, cmd: Command) -> bool {
+    /// Applies a command; `Some(online)` if it asks for a sync.
+    fn handle(&mut self, cmd: Command) -> Option<bool> {
         match cmd {
-            Command::Sync => return true,
-            Command::NetUp => self.online = true,
+            Command::Sync { online } => return Some(online),
+            Command::NetUp => {}
             Command::SetOpen(id) => self.open = id,
             Command::Snapshot(docs) => {
                 record_local(&mut self.state, &docs);
                 self.save();
             }
         }
-        false
+        None
     }
 
-    fn sync(&mut self) {
-        let asked = !self.online;
+    fn sync(&mut self, online: bool) {
+        (self.notify)(Notice::Status(StatusLine::Syncing));
+        let asked = !online;
         if asked {
             (self.notify)(Notice::WantWifi(true));
             if !self.wait_for_wifi() {
@@ -171,11 +165,9 @@ impl<H: Hub, S: StateStore, F: Fn(Notice)> Worker<H, S, F> {
                 return;
             }
         }
-        (self.notify)(Notice::Status(StatusLine::Syncing));
         self.post();
         if asked {
             (self.notify)(Notice::WantWifi(false));
-            self.online = false;
         }
     }
 
@@ -185,12 +177,9 @@ impl<H: Hub, S: StateStore, F: Fn(Notice)> Worker<H, S, F> {
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match self.rx.recv_timeout(left) {
-                Ok(Command::NetUp) => {
-                    self.online = true;
-                    return true;
-                }
+                Ok(Command::NetUp) => return true,
                 // This very pass will carry everything queued so far.
-                Ok(Command::Sync) => {}
+                Ok(Command::Sync { .. }) => {}
                 Ok(cmd) => {
                     self.handle(cmd);
                 }
@@ -337,17 +326,17 @@ mod tests {
         dir: PathBuf,
     }
 
-    fn rig(name: &str, state: ClientState, online: bool, wait: Duration, hub: FakeHub) -> Rig {
+    fn rig(name: &str, state: ClientState, wait: Duration, hub: FakeHub) -> Rig {
         let dir = std::env::temp_dir().join(format!("reader-hub-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let hub = Arc::new(hub);
         let store = Arc::new(Mutex::new(state));
         let (ntx, notices) = mpsc::channel();
+        let fake = hub.clone();
         let tx = spawn_with(
-            hub.clone(),
+            move || fake,
             store.clone(),
             dir.clone(),
-            online,
             wait,
             move |n| {
                 let _ = ntx.send(n);
@@ -399,6 +388,9 @@ mod tests {
             .collect()
     }
 
+    const ONLINE: Command = Command::Sync { online: true };
+    const OFFLINE: Command = Command::Sync { online: false };
+
     fn synced() -> StatusLine {
         StatusLine::SyncedAt(String::new())
     }
@@ -429,9 +421,9 @@ mod tests {
 
     #[test]
     fn worker_posts_queue_and_applies_reply() {
-        let r = rig("posts", reading(), true, WIFI_WAIT, FakeHub::default());
+        let r = rig("posts", reading(), WIFI_WAIT, FakeHub::default());
         r.send(Command::Snapshot(local(LocalStatus::Finished, Some(0.1))));
-        r.send(Command::Sync);
+        r.send(ONLINE);
         let (notices, state, hub, dir) = r.finish();
 
         let sent = hub.sent.lock().unwrap().clone();
@@ -473,8 +465,8 @@ mod tests {
             .unwrap()
             .push_back(Err(HubError::Incomplete));
         let before = queued();
-        let r = rig("truncated", before.clone(), true, WIFI_WAIT, hub);
-        r.send(Command::Sync);
+        let r = rig("truncated", before.clone(), WIFI_WAIT, hub);
+        r.send(ONLINE);
         let (notices, state, _, dir) = r.finish();
         assert_eq!(state.queue, before.queue);
         assert_eq!(state.docs, before.docs);
@@ -494,8 +486,8 @@ mod tests {
             .unwrap()
             .push_back(Err(HubError::Unauthorized));
         let before = queued();
-        let r = rig("unauthorized", before.clone(), true, WIFI_WAIT, hub);
-        r.send(Command::Sync);
+        let r = rig("unauthorized", before.clone(), WIFI_WAIT, hub);
+        r.send(ONLINE);
         let (notices, state, _, dir) = r.finish();
         assert_eq!(state.queue, before.queue);
         assert_eq!(
@@ -510,20 +502,29 @@ mod tests {
         let r = rig(
             "offline",
             queued(),
-            false,
             Duration::from_millis(20),
             FakeHub::default(),
         );
-        r.send(Command::Sync);
-        let (notices, state, hub, dir) = r.finish();
+        // Ignored: no wait is running.
+        r.send(Command::NetUp);
+        r.send(OFFLINE);
+        // The sender stays alive: only the bounded wait can end the pass.
+        let mut notices = vec![];
+        while notices.last() != Some(&Notice::WantWifi(false)) {
+            let n = r.notices.recv_timeout(Duration::from_secs(5));
+            notices.push(n.expect("the Wi-Fi wait is bounded"));
+        }
         assert_eq!(
             notices,
             vec![
+                Notice::Status(StatusLine::Syncing),
                 Notice::WantWifi(true),
                 Notice::Status(StatusLine::Offline(1)),
                 Notice::WantWifi(false),
             ]
         );
+        let (rest, state, hub, dir) = r.finish();
+        assert!(rest.is_empty());
         assert!(hub.sent.lock().unwrap().is_empty());
         assert_eq!(state.queue.len(), 1);
         let _ = fs::remove_dir_all(dir);
@@ -531,11 +532,11 @@ mod tests {
 
     #[test]
     fn worker_waits_for_netup() {
-        let r = rig("netup", queued(), false, WIFI_WAIT, FakeHub::default());
-        r.send(Command::Sync);
+        let r = rig("netup", queued(), WIFI_WAIT, FakeHub::default());
+        r.send(OFFLINE);
         r.send(Command::NetUp);
         let (notices, state, _, dir) = r.finish();
-        assert_eq!(notices.first(), Some(&Notice::WantWifi(true)));
+        assert_eq!(notices[1], Notice::WantWifi(true));
         assert_eq!(notices.last(), Some(&Notice::WantWifi(false)));
         assert_eq!(statuses(&notices), vec![StatusLine::Syncing, synced()]);
         assert!(state.queue.is_empty());
@@ -546,9 +547,9 @@ mod tests {
     fn interrupted_download_is_refetched() {
         let hub = FakeHub::default();
         hub.cut.lock().unwrap().insert("v2".into());
-        let r = rig("refetch", ClientState::default(), true, WIFI_WAIT, hub);
-        r.send(Command::Sync);
-        r.send(Command::Sync);
+        let r = rig("refetch", ClientState::default(), WIFI_WAIT, hub);
+        r.send(ONLINE);
+        r.send(ONLINE);
         let (notices, _, hub, dir) = r.finish();
 
         let sent = hub.sent.lock().unwrap().clone();
@@ -578,8 +579,8 @@ mod tests {
     fn interrupted_download_leaves_no_file() {
         let hub = FakeHub::default();
         hub.cut.lock().unwrap().insert("v2".into());
-        let r = rig("cut", ClientState::default(), true, WIFI_WAIT, hub);
-        r.send(Command::Sync);
+        let r = rig("cut", ClientState::default(), WIFI_WAIT, hub);
+        r.send(ONLINE);
         let (notices, _, _, dir) = r.finish();
         assert!(dir.join("d1-v1.epub").exists());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no .part, no d2");
@@ -604,17 +605,24 @@ mod tests {
     #[test]
     fn syncs_coalesce() {
         let (hub, entered, release) = gated();
-        let r = rig("coalesce", ClientState::default(), true, WIFI_WAIT, hub);
-        r.send(Command::Sync);
+        let r = rig(
+            "coalesce",
+            ClientState::default(),
+            Duration::from_millis(20),
+            hub,
+        );
+        r.send(ONLINE);
         entered.recv().unwrap();
-        for _ in 0..3 {
-            r.send(Command::Sync);
+        // The latest online wins: one more pass, without asking for Wi-Fi.
+        for c in [OFFLINE, OFFLINE, ONLINE] {
+            r.send(c);
         }
         release.send(()).unwrap();
         entered.recv().unwrap();
         drop(release);
-        let (_, _, hub, dir) = r.finish();
+        let (notices, _, hub, dir) = r.finish();
         assert_eq!(hub.sent.lock().unwrap().len(), 2);
+        assert!(!notices.iter().any(|n| matches!(n, Notice::WantWifi(_))));
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -623,9 +631,9 @@ mod tests {
         let (hub, entered, release) = gated();
         let mut s = reading();
         s.docs.get_mut("d").unwrap().last_write_id = "w0".into();
-        let r = rig("snapshot", s, true, WIFI_WAIT, hub);
+        let r = rig("snapshot", s, WIFI_WAIT, hub);
         r.send(Command::Snapshot(local(LocalStatus::Reading, Some(0.4))));
-        r.send(Command::Sync);
+        r.send(ONLINE);
         entered.recv().unwrap();
         let in_flight = r.hub.sent.lock().unwrap()[0].updates[0].id.clone();
         let reply = manifest(vec![doc(
@@ -658,12 +666,11 @@ mod tests {
         let r = rig(
             "open",
             ClientState::default(),
-            true,
             WIFI_WAIT,
             FakeHub::default(),
         );
         r.send(Command::SetOpen(Some("d2".into())));
-        r.send(Command::Sync);
+        r.send(ONLINE);
         let (_, _, _, dir) = r.finish();
         assert!(dir.join("d1-v1.epub").exists());
         assert!(!dir.join("d2-v2.epub").exists());
