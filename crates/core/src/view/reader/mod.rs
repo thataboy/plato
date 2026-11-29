@@ -291,6 +291,11 @@ fn find_cut(frame: &Rectangle, y_pos: i32, scale: f32, dir: LinearDir, lines: &[
 }
 
 impl Reader {
+    /// The document's path, current page and page count (read by the emulator's `state` command).
+    pub fn location(&self) -> (&std::path::Path, usize, usize) {
+        (&self.info.file.path, self.current_page, self.pages_count)
+    }
+
     pub fn new(rect: Rectangle, mut info: Info, hub: &Hub, context: &mut Context) -> Option<Reader> {
         let id = ID_FEEDER.next();
         let settings = &context.settings;

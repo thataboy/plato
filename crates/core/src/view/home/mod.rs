@@ -80,6 +80,11 @@ struct Fetcher {
 }
 
 impl Home {
+    /// The books listed in the current directory (read by the emulator's `state` command).
+    pub fn visible_books(&self) -> &[Info] {
+        &self.visible_books
+    }
+
     pub fn new(rect: Rectangle, hub: &Hub, rq: &mut RenderQueue, context: &mut Context) -> Result<Home, Error> {
         let id = ID_FEEDER.next();
         let dpi = CURRENT_DEVICE.dpi;

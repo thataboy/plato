@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Send one command to the emulator started by tools/emu-start.sh.
 
-tools/emu tap X Y | hold X Y [MS] | swipe X1 Y1 X2 Y2 [MS] | button NAME [MS] | shot PATH | stop
+tools/emu tap X Y | hold X Y [MS] | swipe X1 Y1 X2 Y2 [MS] | button NAME [MS] | shot PATH | state | stop
 """
 import os, pathlib, signal, socket, sys
 

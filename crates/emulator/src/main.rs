@@ -260,7 +260,7 @@ fn main() -> Result<(), Error> {
     let (tx, rx) = mpsc::channel();
     let (ty, ry) = mpsc::channel();
     let touch_screen = gesture_events(ry);
-    let shots = std::env::var("PLATO_CONTROL_SOCKET").ok()
+    let queries = std::env::var("PLATO_CONTROL_SOCKET").ok()
                     .map(|path| control::start(&path, ty.clone()));
 
     let tx2 = tx.clone();
@@ -303,9 +303,9 @@ fn main() -> Result<(), Error> {
     let mut bus = VecDeque::with_capacity(4);
 
     'outer: loop {
-        if let Some(shots) = shots.as_ref() {
-            while let Ok((path, reply)) = shots.try_recv() {
-                reply.send(context.fb.save(&path).map_err(|e| e.to_string())).ok();
+        if let Some(queries) = queries.as_ref() {
+            while let Ok((query, reply)) = queries.try_recv() {
+                reply.send(control::answer(query, view.as_ref(), &mut context)).ok();
             }
         }
         let mut event_pump = sdl_context.event_pump().unwrap();

@@ -355,6 +355,7 @@ version = "0.9.45"
 dependencies = [
  "plato-core",
  "sdl2",
+ "serde_json",
 ]
 
 [[package]]
