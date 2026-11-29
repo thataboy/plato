@@ -102,16 +102,7 @@ pub fn document_id(lib: &Library, path: &Path) -> Option<String> {
 /// Brings the library in line with the manifest: adds (or updates) the documents whose file is on disk,
 /// removes unlisted documents and superseded versions (never `open`, removed once closed),
 /// applies the plan's statuses and positions, shows the manifest's libraries.
-/// Statuses of `open` go to `deferred` (the latest per document), set by `apply_deferred`
-/// once it is closed.
-pub fn apply(
-    lib: &mut Library,
-    plan: &Plan,
-    manifest: &Reply,
-    open: Option<&str>,
-    memo: &mut Positions,
-    deferred: &mut BTreeMap<String, LocalStatus>,
-) {
+pub fn apply(lib: &mut Library, plan: &Plan, manifest: &Reply, open: Option<&str>, memo: &mut Positions) {
     let ours: Vec<(String, PathBuf, Option<ReaderInfo>)> = lib
         .db
         .values()
@@ -162,10 +153,8 @@ pub fn apply(
     }
 
     for (id, status) in &plan.apply_status {
-        // The reader would overwrite it on close.
-        if open == Some(id.as_str()) {
-            deferred.insert(id.clone(), *status);
-        } else {
+        // The reader would overwrite it on close; the domain plans it again then.
+        if open != Some(id.as_str()) {
             set_status(lib, manifest, id, *status);
         }
     }
@@ -190,12 +179,6 @@ pub fn apply(
     }
 
     lib.set_virtual_dirs(Some(virtual_dirs(manifest)));
-}
-
-pub fn apply_deferred(lib: &mut Library, manifest: &Reply, deferred: &mut BTreeMap<String, LocalStatus>) {
-    for (id, status) in std::mem::take(deferred) {
-        set_status(lib, manifest, &id, status);
-    }
 }
 
 /// Sets the status of the manifest's document `id`, if the library holds it.
@@ -322,22 +305,6 @@ mod tests {
         assert_eq!(back.position, Some(d1.state.position.clone()));
     }
 
-    #[test]
-    fn open_document_status_waits_for_close() {
-        let (_home, mut lib) = library("open-status");
-        let m = manifest();
-        fs::copy(ARTICLE, lib.home.join("d1-v1.epub")).unwrap();
-        let plan = Plan { apply_status: vec![("d1".into(), LocalStatus::Finished)], ..Plan::default() };
-        let (memo, deferred) = (&mut Positions::new(), &mut BTreeMap::new());
-        apply(&mut lib, &plan, &m, Some("d1"), memo, deferred);
-        // A later sync while still open keeps it.
-        apply(&mut lib, &Plan::default(), &m, Some("d1"), memo, deferred);
-        assert_eq!(entry(&lib, "d1-v1.epub").unwrap().simple_status(), SimpleStatus::New);
-        apply_deferred(&mut lib, &m, deferred);
-        assert!(deferred.is_empty());
-        assert_eq!(entry(&lib, "d1-v1.epub").unwrap().simple_status(), SimpleStatus::Finished);
-    }
-
     fn library(name: &str) -> (TempDir, Library) {
         let home = TempDir::new(&format!("plato-{name}"));
         let lib = Library::new(&home, LibraryMode::Database).unwrap();
@@ -387,9 +354,7 @@ mod tests {
             ..Plan::default()
         };
         let memo = &mut Positions::new();
-        let deferred = &mut BTreeMap::new();
-        apply(&mut lib, &plan, &m, Some("open"), memo, deferred);
-        assert!(deferred.is_empty());
+        apply(&mut lib, &plan, &m, Some("open"), memo);
 
         let d1 = entry(&lib, "d1-v1.epub").expect("d1 added");
         assert_eq!(d1.title, "First");

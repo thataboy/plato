@@ -3,7 +3,7 @@
 use super::adapters::plato;
 use super::adapters::store::{JsonFileStore, STATE_FILE};
 use super::domain::ports::StateStore;
-use super::domain::types::{LocalStatus, Reply};
+use super::domain::types::Reply;
 use super::worker::{self, Command, Notice, StatusLine};
 use crate::context::Context;
 use crate::library::Library;
@@ -11,7 +11,6 @@ use crate::metadata::SortMethod;
 use crate::settings::{LibraryMode, LibrarySettings, Settings};
 use crate::view::Event;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
@@ -24,8 +23,6 @@ pub struct Session {
     status: Option<StatusLine>,
     manifest: Option<Reply>,
     open: Option<String>,
-    /// Server statuses of the open document, set once it is closed.
-    deferred_status: BTreeMap<String, LocalStatus>,
     positions: RefCell<plato::Positions>,
     /// Wi-Fi was turned on for a sync: turn it back off after.
     wifi_ours: bool,
@@ -69,7 +66,6 @@ pub fn start(context: &mut Context, hub: &Sender<Event>, always_online: bool) {
         status: None,
         manifest,
         open: None,
-        deferred_status: BTreeMap::new(),
         positions: RefCell::default(),
         wifi_ours: false,
     });
@@ -119,15 +115,10 @@ pub fn opened(context: &mut Context, path: &Path) {
 
 /// A reader closed, after saving its reading state to the library.
 pub fn reader_closed(context: &mut Context) {
-    let active = is_active(context);
     let Some(s) = context.reader_hub.as_mut() else { return };
     if s.open.take().is_some() {
         s.tx.send(Command::SetOpen(None)).ok();
     }
-    if let (true, Some(m)) = (active, &s.manifest) {
-        plato::apply_deferred(&mut context.library, m, &mut s.deferred_status);
-    }
-    s.deferred_status.clear();
     sync(context);
 }
 
@@ -170,12 +161,12 @@ pub fn on_notice(context: &mut Context, notice: &Notice) -> bool {
             let open = s.open.as_deref();
             let positions = s.positions.get_mut();
             if active {
-                plato::apply(&mut context.library, plan, manifest, open, positions, &mut s.deferred_status);
+                plato::apply(&mut context.library, plan, manifest, open, positions);
                 return true;
             }
             match Library::new(&s.library_path, LibraryMode::Database) {
                 Ok(mut library) => {
-                    plato::apply(&mut library, plan, manifest, open, positions, &mut s.deferred_status);
+                    plato::apply(&mut library, plan, manifest, open, positions);
                     library.flush();
                 }
                 Err(e) => eprintln!("reader-hub: can't load the library: {:#}", e),

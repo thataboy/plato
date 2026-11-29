@@ -156,6 +156,4 @@ pub struct Plan {
     pub delete: Vec<String>,
     pub apply_status: Vec<(String, LocalStatus)>,
     pub apply_position: Vec<(String, Position)>,
-    /// Open documents whose position changed on the server: offer the jump.
-    pub deferred: Vec<String>,
 }

@@ -22,8 +22,9 @@ pub fn downloads(
 /// Adopts the reconciled manifest the server answered the batch `sent` with. `held`: the
 /// files on disk once the downloads are done.
 ///
-/// Only what Plato will apply is adopted: a document whose current file is not held keeps
-/// its adopted state, so that its status and position are planned once it is.
+/// Only what Plato will apply is adopted: a document whose current file is not held, or
+/// that is open (the reader would overwrite its state on close), keeps its adopted state, so
+/// that its status and position are planned once it is held and closed.
 pub fn adopt(
     state: &mut ClientState,
     sent: &[String],
@@ -73,7 +74,7 @@ pub fn adopt(
         }
         let prev = d.adopted.clone();
         let mut next = s.clone();
-        let deferred = held.get(id) != Some(&doc.file);
+        let deferred = held.get(id) != Some(&doc.file) || open == Some(id.as_str());
         if deferred && prev.is_none() {
             continue;
         }
@@ -114,9 +115,6 @@ pub fn adopt(
             .is_some_and(|p| p.position_rev == s.position_rev)
         {
             true
-        } else if open == Some(id.as_str()) {
-            plan.deferred.push(id.clone());
-            false
         } else if deferred {
             false
         } else {
@@ -248,17 +246,18 @@ mod tests {
     }
 
     #[test]
-    fn position_for_open_document_is_deferred() {
+    fn open_document_is_planned_once_closed() {
         let mut s = reading();
-        let m = manifest(vec![doc("d", server_state(1, "reading", 0.7, 4, "other"))]);
+        let m = manifest(vec![doc("d", server_state(2, "read", 0.7, 4, "other"))]);
         let plan = adopt(&mut s, &[], m.clone(), &held(), Some("d"));
-        assert!(plan.apply_position.is_empty());
-        assert_eq!(plan.deferred, vec!["d".to_string()]);
-        assert_eq!(s.docs["d"].adopted.as_ref().unwrap().position_rev, 3);
+        assert_eq!(plan, Plan::default());
+        assert_eq!(s.docs["d"].adopted, reading().docs["d"].adopted);
+        assert_eq!(s.docs["d"].local, reading().docs["d"].local);
 
         let plan = adopt(&mut s, &[], m, &held(), None);
+        assert_eq!(plan.apply_status, vec![("d".to_string(), LocalStatus::Finished)]);
         assert_eq!(plan.apply_position, vec![("d".to_string(), pos(0.7))]);
-        assert!(plan.deferred.is_empty());
+        assert_eq!(s.docs["d"].adopted.as_ref().unwrap().cycle, 2);
     }
 
     #[test]
