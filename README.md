@@ -14,6 +14,8 @@ Kobo client for [reader-hub](https://github.com/Crocmagnon/reader-hub), the read
 3. Create `/mnt/onboard/.adds/reader-kobo/Settings.toml` from `Settings-sample.toml` and add:
 
    ```toml
+   keyboard-layout = "Français"  # optional: AZERTY, accents on Alt+Shift; before any [section]
+
    [reader-hub]
    url = "https://reader-hub.example"
    token = "<device token>"
