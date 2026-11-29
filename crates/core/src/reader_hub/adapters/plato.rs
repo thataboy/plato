@@ -100,8 +100,11 @@ pub fn document_id(lib: &Library, path: &Path) -> Option<String> {
 }
 
 /// Brings the library in line with the manifest: adds (or updates) the documents whose file is on disk,
-/// removes unlisted documents and superseded versions (never `open`, removed once closed),
-/// applies the plan's statuses and positions, shows the manifest's libraries.
+/// removes unlisted documents and superseded versions, applies the plan's statuses and
+/// positions, shows the manifest's libraries. `open` is left as it is: the reader would
+/// overwrite its state on close, and the sync on close brings it in line.
+// ponytail: a document opened between the worker's adoption and this call misses its plan
+// until the server changes it again; carry the plan over to the close if that bites.
 pub fn apply(lib: &mut Library, plan: &Plan, manifest: &Reply, open: Option<&str>, memo: &mut Positions) {
     let ours: Vec<(String, PathBuf, Option<ReaderInfo>)> = lib
         .db
@@ -130,7 +133,7 @@ pub fn apply(lib: &mut Library, plan: &Plan, manifest: &Reply, open: Option<&str
             }
             continue;
         }
-        if !lib.home.join(path).exists() {
+        if open == Some(d.id.as_str()) || !lib.home.join(path).exists() {
             continue;
         }
         // ponytail: a new version keeps the old one's offset as is; convert it through the
@@ -160,6 +163,9 @@ pub fn apply(lib: &mut Library, plan: &Plan, manifest: &Reply, open: Option<&str
     }
 
     for (id, pos) in &plan.apply_position {
+        if open == Some(id.as_str()) {
+            continue;
+        }
         let Some(path) = current.get(id.as_str()) else { continue };
         // A new document has no reading state to hold a position.
         let Some(mut reader) = entry(lib, path).and_then(|info| info.reader.clone()) else {
@@ -305,6 +311,43 @@ mod tests {
         assert_eq!(back.position, Some(d1.state.position.clone()));
     }
 
+    #[test]
+    fn open_document_is_left_as_is() {
+        let (_home, mut lib) = library("open");
+        let m = manifest();
+        for (n, name) in ["d1-v1.epub", "d2-old.epub", "d2-v2.epub"].iter().enumerate() {
+            copy(&lib, name, n as u64);
+        }
+        for (id, name) in [("d1", "d1-v1.epub"), ("d2", "d2-old.epub")] {
+            let mut info = super::info_from_manifest_document(&m.documents[0]);
+            (info.identifier, info.file.path) = (id.into(), name.into());
+            info.reader = Some(ReaderInfo::default());
+            lib.add_document(info);
+        }
+        let pos = Position { spine: 0, ..m.documents[1].state.position.clone() };
+        let plan = Plan {
+            apply_status: vec![("d1".into(), LocalStatus::Finished)],
+            apply_position: vec![("d1".into(), pos)],
+            ..Plan::default()
+        };
+        // The new version comes in once the old one is closed.
+        apply(&mut lib, &Plan::default(), &m, Some("d2"), &mut Positions::new());
+        assert!(entry(&lib, "d2-v2.epub").is_none());
+        assert!(entry(&lib, "d2-old.epub").is_some());
+        apply(&mut lib, &plan, &m, Some("d1"), &mut Positions::new());
+        let d1 = entry(&lib, "d1-v1.epub").unwrap().reader.clone().unwrap();
+        assert_eq!((d1.finished, d1.current_page), (false, 0));
+        assert!(entry(&lib, "d2-v2.epub").is_some());
+        assert!(entry(&lib, "d2-old.epub").is_none());
+    }
+
+    /// Plato fingerprints a file by its size and mtime: makes each copy distinct.
+    fn copy(lib: &Library, name: &str, n: u64) {
+        fs::copy(ARTICLE, lib.home.join(name)).unwrap();
+        let f = fs::File::options().write(true).open(lib.home.join(name)).unwrap();
+        f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(400_000_000 + n)).unwrap();
+    }
+
     fn library(name: &str) -> (TempDir, Library) {
         let home = TempDir::new(&format!("plato-{name}"));
         let lib = Library::new(&home, LibraryMode::Database).unwrap();
@@ -317,14 +360,8 @@ mod tests {
         let mut m = manifest();
         m.documents[1].ranks.insert("readeck-unread".into(), 0);
         m.documents[0].ranks.insert("readeck-unread".into(), 1);
-        // Plato fingerprints a file by its size and mtime: make each copy distinct.
-        let copy = |name: &str, n: u64| {
-            fs::copy(ARTICLE, lib.home.join(name)).unwrap();
-            let f = fs::File::options().write(true).open(lib.home.join(name)).unwrap();
-            f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(400_000_000 + n)).unwrap();
-        };
         for (n, name) in ["d1-v1.epub", "d2-v2.epub", "gone-v0.epub", "open-v0.epub", "d2-old.epub", "book.epub"].iter().enumerate() {
-            copy(name, n as u64);
+            copy(&lib, name, n as u64);
         }
         for (id, name) in [("gone", "gone-v0.epub"), ("open", "open-v0.epub"), ("d2", "d2-old.epub")] {
             let mut info = Info::default();

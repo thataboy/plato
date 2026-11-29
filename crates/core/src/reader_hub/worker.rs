@@ -13,6 +13,7 @@ use std::fmt;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,9 +28,11 @@ pub enum Command {
     NetUp,
     /// Plato's current view of the reader-hub documents.
     Snapshot(Vec<LocalDoc>),
-    /// The document open on screen, if any.
-    SetOpen(Option<String>),
 }
+
+/// The ID of the document open on screen, if any: set by the UI thread as it opens and
+/// closes it, read by the worker as late as it can.
+pub type Open = Arc<Mutex<Option<String>>>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Notice {
@@ -66,6 +69,7 @@ impl fmt::Display for StatusLine {
 /// Starts the worker with the real server and state file.
 pub fn spawn(
     settings: ReaderHubSettings,
+    open: Open,
     notices: impl Fn(Notice) + Send + 'static,
 ) -> Sender<Command> {
     let store = JsonFileStore {
@@ -73,7 +77,7 @@ pub fn spawn(
     };
     let dir = settings.library_path.clone();
     let hub = move || HttpHub::new(&settings.url, &settings.token);
-    spawn_with(hub, store, dir, WIFI_WAIT, notices)
+    spawn_with(hub, store, dir, open, WIFI_WAIT, notices)
 }
 
 /// `hub` is built on the worker thread.
@@ -81,6 +85,7 @@ pub(crate) fn spawn_with<H: Hub>(
     hub: impl FnOnce() -> H + Send + 'static,
     store: impl StateStore + Send + 'static,
     dir: PathBuf,
+    open: Open,
     wifi_wait: Duration,
     notices: impl Fn(Notice) + Send + 'static,
 ) -> Sender<Command> {
@@ -94,7 +99,7 @@ pub(crate) fn spawn_with<H: Hub>(
             hub: hub(),
             store,
             dir,
-            open: None,
+            open,
             wifi_wait,
             notify: notices,
             rx,
@@ -109,7 +114,7 @@ struct Worker<H, S, F> {
     store: S,
     dir: PathBuf,
     state: ClientState,
-    open: Option<String>,
+    open: Open,
     wifi_wait: Duration,
     notify: F,
     rx: Receiver<Command>,
@@ -138,7 +143,6 @@ impl<H: Hub, S: StateStore, F: Fn(Notice)> Worker<H, S, F> {
         match cmd {
             Command::Sync { online } => return Some(online),
             Command::NetUp => {}
-            Command::SetOpen(id) => self.open = id,
             Command::Snapshot(docs) => {
                 record_local(&mut self.state, &docs);
                 self.save();
@@ -198,13 +202,15 @@ impl<H: Hub, S: StateStore, F: Fn(Notice)> Worker<H, S, F> {
         };
         let sent: Vec<String> = batch.updates.into_iter().map(|u| u.id).collect();
         // A failed download is fetched next time; until then its document is not adopted.
-        let downloaded: Vec<_> = downloads(&reply, &held, self.open.as_deref())
+        let downloaded: Vec<_> = downloads(&reply, &held, self.open().as_deref())
             .into_iter()
             .filter(|(id, version)| self.download(id, version))
             .collect();
         let held = self.held(&reply);
         let manifest = reply.clone();
-        let mut plan = adopt(&mut self.state, &sent, reply, &held, self.open.as_deref());
+        // Read last: a document opened during the downloads is still deferred.
+        let open = self.open();
+        let mut plan = adopt(&mut self.state, &sent, reply, &held, open.as_deref());
         plan.download = downloaded;
         self.save();
         (self.notify)(Notice::Applied(plan, manifest));
@@ -231,6 +237,10 @@ impl<H: Hub, S: StateStore, F: Fn(Notice)> Worker<H, S, F> {
             .filter(|d| self.dir.join(file_name(&d.id, &d.file)).exists())
             .map(|d| (d.id.clone(), d.file.clone()))
             .collect()
+    }
+
+    fn open(&self) -> Option<String> {
+        self.open.lock().unwrap().clone()
     }
 
     fn finish(&mut self, result: SyncResult, status: StatusLine) {
@@ -315,6 +325,7 @@ mod tests {
         notices: Receiver<Notice>,
         hub: Arc<FakeHub>,
         store: Arc<Mutex<ClientState>>,
+        open: Open,
         dir: TempDir,
     }
 
@@ -324,10 +335,12 @@ mod tests {
         let store = Arc::new(Mutex::new(state));
         let (ntx, notices) = mpsc::channel();
         let fake = hub.clone();
+        let open = Open::default();
         let tx = spawn_with(
             move || fake,
             store.clone(),
             dir.to_path_buf(),
+            open.clone(),
             wait,
             move |n| {
                 let _ = ntx.send(n);
@@ -338,6 +351,7 @@ mod tests {
             notices,
             hub,
             store,
+            open,
             dir,
         }
     }
@@ -650,6 +664,23 @@ mod tests {
     }
 
     #[test]
+    fn document_opened_during_sync_is_deferred() {
+        let (hub, entered, release) = gated();
+        let r = rig("opened", ClientState::default(), WIFI_WAIT, hub);
+        r.send(ONLINE);
+        entered.recv().unwrap();
+        *r.open.lock().unwrap() = Some("d2".into());
+        release.send(()).unwrap();
+        drop(release);
+        let (notices, state, _, dir) = r.finish();
+        assert!(!dir.join("d2-v2.epub").exists());
+        let plan = &plans(&notices)[0];
+        assert!(plan.apply_status.iter().all(|(id, _)| id != "d2"));
+        assert!(plan.apply_position.iter().all(|(id, _)| id != "d2"));
+        assert_eq!(state.docs.get("d2").and_then(|d| d.adopted.as_ref()), None);
+    }
+
+    #[test]
     fn open_document_is_not_downloaded() {
         let r = rig(
             "open",
@@ -657,7 +688,7 @@ mod tests {
             WIFI_WAIT,
             FakeHub::default(),
         );
-        r.send(Command::SetOpen(Some("d2".into())));
+        *r.open.lock().unwrap() = Some("d2".into());
         r.send(ONLINE);
         let (_, _, _, dir) = r.finish();
         assert!(dir.join("d1-v1.epub").exists());

@@ -131,7 +131,7 @@ impl Device {
             library_path: dir.clone(),
         };
         let (notices, rx) = mpsc::channel();
-        let tx = spawn(settings, move |n| {
+        let tx = spawn(settings, Default::default(), move |n| {
             let _ = notices.send(n);
         });
         Device { dir, tx, rx }

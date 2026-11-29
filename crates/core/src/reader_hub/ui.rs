@@ -22,7 +22,7 @@ pub struct Session {
     always_online: bool,
     status: Option<StatusLine>,
     manifest: Option<Reply>,
-    open: Option<String>,
+    open: worker::Open,
     positions: RefCell<plato::Positions>,
     /// Wi-Fi was turned on for a sync: turn it back off after.
     wifi_ours: bool,
@@ -56,7 +56,8 @@ pub fn start(context: &mut Context, hub: &Sender<Event>, always_online: bool) {
     let manifest = JsonFileStore { path: rh.library_path.join(STATE_FILE) }.load().manifest;
     let hub = hub.clone();
     let library_path = rh.library_path.clone();
-    let tx = worker::spawn(rh, move |n| {
+    let open = worker::Open::default();
+    let tx = worker::spawn(rh, open.clone(), move |n| {
         hub.send(Event::ReaderHub(n)).ok();
     });
     context.reader_hub = Some(Session {
@@ -65,7 +66,7 @@ pub fn start(context: &mut Context, hub: &Sender<Event>, always_online: bool) {
         always_online,
         status: None,
         manifest,
-        open: None,
+        open,
         positions: RefCell::default(),
         wifi_ours: false,
     });
@@ -99,7 +100,8 @@ pub fn sync(context: &Context) {
 
 fn snapshot(s: &Session, library: &Library) {
     if let Some(m) = &s.manifest {
-        let docs = plato::local_docs(library, m, s.open.as_deref(), &mut s.positions.borrow_mut());
+        let open = s.open.lock().unwrap().clone();
+        let docs = plato::local_docs(library, m, open.as_deref(), &mut s.positions.borrow_mut());
         s.tx.send(Command::Snapshot(docs)).ok();
     }
 }
@@ -107,24 +109,22 @@ fn snapshot(s: &Session, library: &Library) {
 /// A reader opened the document at `path` (relative to the library).
 pub fn opened(context: &mut Context, path: &Path) {
     let id = active(context).and_then(|_| plato::document_id(&context.library, path));
-    if let (Some(s), Some(id)) = (context.reader_hub.as_mut(), id) {
-        s.open = Some(id.clone());
-        s.tx.send(Command::SetOpen(Some(id))).ok();
+    if let (Some(s), Some(id)) = (&context.reader_hub, id) {
+        *s.open.lock().unwrap() = Some(id);
     }
 }
 
 /// A reader closed, after saving its reading state to the library.
 pub fn reader_closed(context: &mut Context) {
-    let Some(s) = context.reader_hub.as_mut() else { return };
-    if s.open.take().is_some() {
-        s.tx.send(Command::SetOpen(None)).ok();
+    if let Some(s) = &context.reader_hub {
+        s.open.lock().unwrap().take();
     }
     sync(context);
 }
 
 /// The device is about to sleep: record the open document's state, without syncing.
 pub fn suspending(context: &Context) {
-    if let Some(s) = active(context).filter(|s| s.open.is_some()) {
+    if let Some(s) = active(context).filter(|s| s.open.lock().unwrap().is_some()) {
         snapshot(s, &context.library);
     }
 }
@@ -158,7 +158,8 @@ pub fn on_notice(context: &mut Context, notice: &Notice) -> bool {
         Notice::WantWifi(_) => {}
         Notice::Applied(plan, manifest) => {
             s.manifest = Some(manifest.clone());
-            let open = s.open.as_deref();
+            let open = s.open.lock().unwrap().clone();
+            let open = open.as_deref();
             let positions = s.positions.get_mut();
             if active {
                 plato::apply(&mut context.library, plan, manifest, open, positions);
