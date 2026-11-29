@@ -1570,6 +1570,9 @@ impl View for Home {
                 if reader_hub::on_notice(context, notice) {
                     // The manifest may change the libraries: list the directory again.
                     let dir = mem::take(&mut self.current_directory);
+                    if let Some(index) = locate::<NavigationBar>(self) {
+                        self.children[index].downcast_mut::<NavigationBar>().unwrap().clear();
+                    }
                     self.sort(false, hub, rq, context);
                     self.select_directory(&dir, hub, rq, context);
                 } else {

@@ -78,7 +78,7 @@ pub fn document_id(lib: &Library, path: &Path) -> Option<String> {
         .map(|info| info.identifier.clone())
 }
 
-/// Brings the library in line with the manifest: adds the documents whose file is on disk,
+/// Brings the library in line with the manifest: adds (or updates) the documents whose file is on disk,
 /// removes unlisted documents and superseded versions (never `open`, removed once closed),
 /// applies the plan's statuses and positions, shows the manifest's libraries.
 pub fn apply(lib: &mut Library, plan: &Plan, manifest: &Reply, open: Option<&str>) {
@@ -96,10 +96,19 @@ pub fn apply(lib: &mut Library, plan: &Plan, manifest: &Reply, open: Option<&str
 
     for d in &manifest.documents {
         let path = &current[d.id.as_str()];
-        if entry(lib, path).is_some() || !lib.home.join(path).exists() {
+        let mut info = info_from_manifest_document(d);
+        // Already listed, or imported by Plato from the EPUB: the manifest's metadata wins.
+        let fp = lib.paths.get(Path::new(path)).copied();
+        if let Some(old) = fp.and_then(|fp| lib.db.get_mut(&fp)) {
+            info.reader = old.reader.take();
+            info.added = old.added;
+            *old = info;
+            lib.has_db_changed = true;
             continue;
         }
-        let mut info = info_from_manifest_document(d);
+        if !lib.home.join(path).exists() {
+            continue;
+        }
         // ponytail: a new version keeps the old one's offset as is; convert it through the
         // protocol position if re-extracted articles shift text much.
         info.reader = ours.iter().find(|(id, ..)| id == &d.id).and_then(|(.., r)| r.clone());
@@ -268,6 +277,12 @@ mod tests {
             info.reader = Some(ReaderInfo::default());
             lib.add_document(info);
         }
+        // Imported by Plato from the EPUB's own metadata before the sync could add it.
+        let mut imported = Info::default();
+        imported.identifier = "urn:uuid:x".into();
+        imported.title = "From the EPUB".into();
+        imported.file.path = "d1-v1.epub".into();
+        lib.add_document(imported);
         // Imported by hand: not a reader-hub document.
         let mut book = Info::default();
         book.identifier = "isbn".into();
