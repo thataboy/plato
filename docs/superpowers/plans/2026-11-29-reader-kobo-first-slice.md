@@ -191,30 +191,30 @@ Pure restructuring: no behaviour change, every existing test keeps passing (move
 - [ ] **Step 4: Run** → PASS.
 - [ ] **Step 5: Commit** `feat(reader-hub): background sync worker`, branch `rh-5-worker`, draft PR against `rh-4-library`.
 
-### Task 5b: Local integration rig against a real reader-hub *(Gabriel's request; not run in CI)*
+### Task 5b: Local stack — real Readeck and reader-hub — and integration tests *(Gabriel's request; run by hand, not in CI)*
 
-A real reader-hub, fed by a fake Readeck, exercised by the client's real adapters: the slice's one end-to-end check, run by hand (`tools/integration.sh`), and reused for the emulator checks of Task 6.
+A real Readeck, a real reader-hub built from the current state of its repository, and the client's real adapters. The same stack serves the emulator checks of Task 6 and the end-to-end scenarios of Task 6b.
 
-**Files (reader-hub repo, `~/Projects/github.com/Crocmagnon/reader-hub`, its own branch `dev-fake-readeck` and draft PR against its `main`):**
-- Create: `internal/adapters/readeck/readecktest/fake.go` (the fake Readeck moved out of `cmd/reader-hub/fakereadeck_test.go`, exported, with no `*testing.T` in the type), `cmd/fake-readeck/main.go`
-- Modify: `cmd/reader-hub/fakereadeck_test.go` / `e2e_test.go` (use the moved fake; behaviour unchanged), `README.md` (a short "Local development" section)
-
-**Files (this repo):**
-- Create: `tools/integration.sh`, `crates/core/tests/reader_hub_integration.rs`
+**Files:**
+- Create: `tools/stack/up.sh`, `tools/stack/down.sh`, `tools/stack/readeck.toml.tmpl`, `tools/stack/articles/` (three small static HTML articles written for the test, with a title, an author meta, a few paragraphs, one image), `tools/stack/stack.py` (helpers shared by the scripts and tests: Readeck API calls, waiting), `crates/core/tests/reader_hub_integration.rs`
+- Modify: `.gitignore` (`/tools/stack/.cache/`, `/tools/stack/run/`)
 
 **Interfaces:**
-- `fake-readeck -addr HOST:PORT -token TOKEN DIR`: serves every `DIR/*.epub` as a loaded bookmark with an article (ID = file stem, title = file stem), plus control routes: `GET /_control/patches` (JSON list of PATCH bodies received), `POST /_control/archive/{id}`, `POST /_control/progress/{id}?p=N`, `POST /_control/remove/{id}`. reader-hub's own tests keep passing unchanged in behaviour (`mise run test`, `mise run lint`).
-- `tools/integration.sh [--keep]`: `READER_HUB_DIR` defaults to `~/Projects/github.com/Crocmagnon/reader-hub`; builds `reader-hub` and `fake-readeck` with `go build`; in a temp dir writes a reader-hub config (shape: `internal/adapters/config` in reader-hub) with one user, the fake as Readeck source (token in a file), one library `Readeck` with status `not_read`, a short poll interval if configurable; seeds the fake with three copies of the synthetic fixture `crates/core/tests/fixtures/reader_hub/article.epub` (`a.epub`, `b.epub`, `c.epub`); starts both on free local ports; waits for the first import; runs `reader-hub device-add --user … --name emulator --client kobo` and captures the token; exports `READER_HUB_URL`, `READER_HUB_TOKEN`, `FAKE_READECK_URL`; runs `cargo test -p plato-core --test reader_hub_integration -- --ignored --test-threads=1`; stops everything unless `--keep`, in which case it prints the `[reader-hub]` section to paste into the emulator's `Settings.toml` and the PIDs to kill.
-- `reader_hub_integration.rs`: every test `#[ignore]` and skipped with a message when the env vars are missing; uses the real `HttpHub`, `JsonFileStore` and the domain functions (or the worker) against the running server, waiting with a bounded retry where the server's poll cycle must run:
-  - `first_sync_downloads_the_library`: 3 documents in the reply, 3 files fetched, sizes match `file_size`.
-  - `finishing_archives_in_readeck`: record the doc `Finished`, sync → within the bound, `/_control/patches` holds `{"is_archived": true}` for it, and a later sync no longer lists it.
-  - `readeck_progress_reaches_the_device`: `/_control/progress/b?p=60` → a later sync yields an `apply_position` for `b` with fraction ≈ 0.6 and `approximate: true`.
-  - `archived_elsewhere_is_deleted`: `/_control/archive/c` → a later sync yields `delete` containing `c`.
+- `tools/stack/up.sh`:
+  - Readeck: a pinned release binary (latest stable from codeberg.org/readeck/readeck releases, version in a variable at the top), downloaded once into `tools/stack/.cache/` and checksum-verified; started with a config from the template (data dir under `tools/stack/run/`, listening on a free local port, `[extractor] denied_ips = []` so it can fetch local pages); `readeck user` creates a user; an API token is obtained through Readeck's API; the three articles are served by `python3 -m http.server` on another local port and added as bookmarks through Readeck's API; wait until they are loaded.
+  - reader-hub: built with `go build` from `READER_HUB_DIR` (default `~/Projects/github.com/Crocmagnon/reader-hub`, current working tree, whatever branch is checked out), config written under `tools/stack/run/` (shape: reader-hub's `internal/adapters/config`; one user, Readeck source with the token, one library `Readeck` status `not_read`, the shortest poll interval it accepts), `serve` started on a free port, wait for the first import, `device-add --user … --name emulator --client kobo` → token.
+  - Writes `tools/stack/run/env` (`READER_HUB_URL`, `READER_HUB_TOKEN`, `READECK_URL`, `READECK_TOKEN`, PIDs) and prints the `[reader-hub]` section for the emulator's `Settings.toml`. Idempotent: refuses to start twice; `down.sh` stops everything and removes `run/`.
+- `reader_hub_integration.rs`: every test `#[ignore]`, reads `tools/stack/run/env` (skips with a message when absent), uses the real `HttpHub`, `JsonFileStore` and domain functions against the running stack, with bounded waits where reader-hub's poll cycle must run:
+  - `first_sync_downloads_the_library`: 3 documents, 3 files fetched, sizes match `file_size`.
+  - `finishing_archives_in_readeck`: record a doc `Finished`, sync → within the bound Readeck's API shows the bookmark archived, and a later sync no longer lists it.
+  - `readeck_progress_reaches_the_device`: set `read_progress = 60` through Readeck's API → a later sync yields an `apply_position` with fraction ≈ 0.6, `approximate: true`.
+  - `archived_in_readeck_is_deleted`: archive a bookmark through Readeck's API → a later sync yields `delete` containing it.
+  - `position_reaches_readeck`: record `Reading` at fraction 0.5 → Readeck's `read_progress` becomes 50 within the bound.
 
-- [ ] **Step 1:** reader-hub side: move the fake, add `cmd/fake-readeck`, keep reader-hub's suite and lint green, commit, push, draft PR (French title/body) against reader-hub `main`.
-- [ ] **Step 2:** This repo: write `tools/integration.sh` and the ignored tests.
-- [ ] **Step 3:** Run `tools/integration.sh` → all four tests pass; run `cargo test -p plato-core` → the ignored tests are skipped, everything else passes.
-- [ ] **Step 4:** Commit `test(reader-hub): local integration rig against a real reader-hub`, branch `rh-5b-integration`, draft PR against `rh-5-worker`.
+- [ ] **Step 1:** Write the stack scripts and articles; `tools/stack/up.sh` then `tools/stack/down.sh` run cleanly twice in a row.
+- [ ] **Step 2:** Write the ignored tests.
+- [ ] **Step 3:** `tools/stack/up.sh && cargo test -p plato-core --test reader_hub_integration -- --ignored --test-threads=1; tools/stack/down.sh` → 5 passed; plain `cargo test -p plato-core` → ignored tests skipped, the rest passes.
+- [ ] **Step 4:** Commit `test(reader-hub): local Readeck + reader-hub stack and integration tests`, branch `rh-5b-stack`, draft PR against `rh-5-worker`.
 
 ### Task 6: Wiring into Plato (app, emulator, home view)
 
@@ -234,8 +234,29 @@ A real reader-hub, fed by a fake Readeck, exercised by the client's real adapter
 - [ ] **Step 1: Write the failing tests** for `adapters/plato.rs`: `info_from_manifest_document`, `local_doc_from_reader_info` (None → New, finished → Finished, else Reading with `adapters::epub::to_protocol` position).
 - [ ] **Step 2: Run** `cargo test -p plato-core reader_hub::adapters::plato` → FAIL.
 - [ ] **Step 3: Implement** the glue and the wiring.
-- [ ] **Step 4: Verify in the emulator** against the local reader-hub started by `tools/integration.sh --keep` (Task 5b), `Settings.toml` holding the `[reader-hub]` section it prints: start with `tools/emu-start.sh`, take screenshots with `tools/emu shot` and look at them: (a) the shelf shows the two documents under a "Readeck" directory with the status line "Synchronisé à …"; (b) open one, page forward three times, go back → reader-hub's state shows the new position (sync again: the manifest position_write_id is the device's); (c) long-press → Mark As → Finished → `/_control/patches` shows the archive; (d) `POST /_control/archive/<id>` on the fake Readeck, tap the status line → "Synchroniser" → it disappears; (e) stop reader-hub, sync → "Serveur injoignable", nothing deleted. Attach the screenshots' descriptions to the PR.
+- [ ] **Step 4: Verify in the emulator** against the local stack started by `tools/stack/up.sh` (Task 5b), `Settings.toml` holding the `[reader-hub]` section it prints: start with `tools/emu-start.sh`, take screenshots with `tools/emu shot` and look at them: (a) the shelf shows the two documents under a "Readeck" directory with the status line "Synchronisé à …"; (b) open one, page forward three times, go back → reader-hub's state shows the new position (sync again: the manifest position_write_id is the device's); (c) long-press → Mark As → Finished → Readeck's API shows the bookmark archived; (d) archive a bookmark through Readeck's API, tap the status line → "Synchroniser" → it disappears; (e) stop reader-hub, sync → "Serveur injoignable", nothing deleted. Attach the screenshots' descriptions to the PR.
 - [ ] **Step 5: Commit** `feat(reader-hub): wire sync into Plato`, branch `rh-6-wiring`, draft PR against `rh-5-worker`.
+
+### Task 6b: End-to-end scenarios — Readeck, reader-hub and reader-kobo, all real *(Gabriel's request; run by hand)*
+
+**Files:**
+- Create: `tools/e2e/run.py` (scenarios), `tools/e2e/README.md` (how to run, what each scenario proves)
+- Modify: `crates/emulator/src/control.rs` (one read-only command `state` returning JSON: current view kind — home or reader —, open document path and page, the home view's visible titles, the status-line text), `tools/emu` (pass-through)
+
+**Interfaces:**
+- `tools/e2e/run.py [SCENARIO…]`: starts the stack (`tools/stack/up.sh`), writes a fresh emulator `Settings.toml` with the `[reader-hub]` section and an empty library dir under `tools/stack/run/`, builds and starts the emulator from the current working tree (`tools/emu-start.sh`), runs the scenarios in order, saves a screenshot after each step under `tools/stack/run/shots/<scenario>/`, stops everything (unless `--keep`), exits non-zero on the first failed assertion. Assertions use `tools/emu state`, the client's state file and library dir, reader-hub's answers, and Readeck's API — never pixels.
+- Scenarios:
+  - `first_sync`: after start, the status line reads "Synchronisé à …" and the three titles are listed under "Readeck".
+  - `read_then_close`: open the first article, page forward twice, go back → Readeck's `read_progress` for it is > 0 within the bound.
+  - `finish_archives`: open an article, page forward until past the last page → back on the list, Readeck shows it archived, and after the next sync it is no longer listed.
+  - `mark_new_from_menu`: long-press a listed article → Mark As → New → no error, still listed, Readeck `read_progress` 0.
+  - `archived_elsewhere`: archive a bookmark through Readeck's API, tap the status line → "Synchroniser" → it disappears from the list.
+  - `added_elsewhere`: add a fourth local article as a bookmark through Readeck's API, sync → it appears.
+  - `offline`: stop reader-hub, sync → status "Serveur injoignable", nothing removed from the list; restart it, sync → "Synchronisé à …".
+
+- [ ] **Step 1:** Add the `state` control command (with a unit-free smoke check: `tools/emu state` returns valid JSON on the home view) and the scenarios.
+- [ ] **Step 2:** Run `tools/e2e/run.py` → all scenarios pass; look at the screenshots of each scenario and describe them in the PR.
+- [ ] **Step 3:** Commit `test: end-to-end scenarios across Readeck, reader-hub and reader-kobo`, branch `rh-6b-e2e`, draft PR against `rh-6-wiring`.
 
 ### Task 7: Packaging for the Kobo
 
@@ -245,4 +266,4 @@ A real reader-hub, fed by a fake Readeck, exercised by the client's real adapter
 
 - [ ] **Step 1:** Add the files above; check `git check-ignore css/epub-user.css` is empty (force-add if the user stylesheet is ignored).
 - [ ] **Step 2:** Cross-build with the koxtoolchain set up in the scratchpad (`/tmp/claude-1000/-home-gaugendre-Projects-github-com/e037cf49-912f-4860-81f6-cbb8ef163c13/scratchpad/tc4`, see `scratchpad/thataboy-build.log` for the exact environment) using `./build.sh` then `./dist.sh`; run the off-device checks (ARM EABI5 hard-float, max GLIBC ≤ 2.18, NEEDED libs present, `.note.ABI-tag` stripped).
-- [ ] **Step 3:** Commit `chore: package reader-kobo for the Kobo`, branch `rh-7-dist`, draft PR against `rh-6-wiring`. The controller installs the dist on the device and asks Gabriel for the device token and an on-device test.
+- [ ] **Step 3:** Commit `chore: package reader-kobo for the Kobo`, branch `rh-7-dist`, draft PR against `rh-6b-e2e`. The controller installs the dist on the device and asks Gabriel for the device token and an on-device test.
