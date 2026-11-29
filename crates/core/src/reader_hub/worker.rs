@@ -213,18 +213,18 @@ impl<H: Hub, S: StateStore, F: Fn(Notice)> Worker<H, S, F> {
         };
         let sent: Vec<String> = batch.updates.into_iter().map(|u| u.id).collect();
         let manifest = reply.clone();
-        let plan = adopt(&mut self.state, &sent, reply, &held, self.open.as_deref());
+        let mut plan = adopt(&mut self.state, &sent, reply, &held, self.open.as_deref());
         self.save();
-        for (id, version) in &plan.download {
-            self.download(id, version);
-        }
+        // Only files actually on disk reach Plato; the others are fetched next time.
+        plan.download
+            .retain(|(id, version)| self.download(id, version));
         (self.notify)(Notice::Applied(plan, manifest));
         let at = chrono::Local::now().format("%-H h %M").to_string();
         self.finish(SyncResult::Ok, StatusLine::SyncedAt(at));
     }
 
     /// Downloads to a `.part` file renamed once complete; a failure is fetched next time.
-    fn download(&self, id: &str, version: &str) {
+    fn download(&self, id: &str, version: &str) -> bool {
         let name = self.dir.join(file_name(id, version));
         let mut part = name.clone().into_os_string();
         part.push(".part");
@@ -232,6 +232,7 @@ impl<H: Hub, S: StateStore, F: Fn(Notice)> Worker<H, S, F> {
         if !ok {
             let _ = fs::remove_file(&part);
         }
+        ok
     }
 
     /// The documents of the last manifest whose file is in the library directory.
@@ -383,6 +384,16 @@ mod tests {
                     Some(StatusLine::SyncedAt(String::new()))
                 }
                 Notice::Status(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn plans(notices: &[Notice]) -> Vec<Plan> {
+        notices
+            .iter()
+            .filter_map(|n| match n {
+                Notice::Applied(p, _) => Some(p.clone()),
                 _ => None,
             })
             .collect()
@@ -544,14 +555,10 @@ mod tests {
         assert_eq!(sent.len(), 2);
         assert!(sent[0].held.is_empty());
         assert_eq!(sent[1].held, [("d1".to_string(), "v1".to_string())].into());
-        let plans: Vec<Plan> = notices
-            .iter()
-            .filter_map(|n| match n {
-                Notice::Applied(p, _) => Some(p.clone()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(plans[1].download, vec![("d2".into(), "v2".into())]);
+        assert_eq!(
+            plans(&notices)[1].download,
+            vec![("d2".into(), "v2".into())]
+        );
         assert_eq!(
             fs::read_to_string(dir.join("d2-v2.epub")).unwrap(),
             "epub v2"
@@ -577,6 +584,10 @@ mod tests {
         assert!(dir.join("d1-v1.epub").exists());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no .part, no d2");
         assert_eq!(statuses(&notices), vec![StatusLine::Syncing, synced()]);
+        assert_eq!(
+            plans(&notices)[0].download,
+            vec![("d1".into(), "v1".into())]
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
