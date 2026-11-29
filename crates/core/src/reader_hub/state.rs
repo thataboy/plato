@@ -4,7 +4,7 @@ use super::wire::{Manifest, Position, State, Update};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
 
 pub const STATE_FILE: &str = ".reader-hub-state.json";
@@ -58,18 +58,32 @@ pub enum SyncResult {
 impl ClientState {
     /// The default state when the file is missing or unreadable.
     pub fn load(path: &Path) -> ClientState {
-        fs::read(path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        let Ok(bytes) = fs::read(path) else {
+            return ClientState::default();
+        };
+        serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+            eprintln!(
+                "reader-hub: ignoring unreadable state file {}: {}",
+                path.display(),
+                e
+            );
+            ClientState::default()
+        })
     }
 
-    /// Writes to a temporary file then renames it over `path`.
+    /// Writes to a synced temporary file then renames it over `path`.
     pub fn save(&self, path: &Path) -> io::Result<()> {
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(".tmp");
-        fs::write(&tmp, serde_json::to_vec(self)?)?;
-        fs::rename(&tmp, path)
+        let write = || -> io::Result<()> {
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(&serde_json::to_vec(self)?)?;
+            f.sync_all()?;
+            fs::rename(&tmp, path)
+        };
+        write().inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })
     }
 }
 
@@ -85,11 +99,21 @@ mod tests {
 
         let mut s = ClientState::default();
         s.tokens.insert("t".into(), 1);
-        s.last_sync = Some(SyncOutcome { at: "2026-11-29T10:00:00+01:00".into(), result: SyncResult::Offline });
+        s.last_sync = Some(SyncOutcome {
+            at: "2026-11-29T10:00:00+01:00".into(),
+            result: SyncResult::Offline,
+        });
         s.save(&path).unwrap();
         assert_eq!(ClientState::load(&path), s);
-        let leftovers = fs::read_dir(&dir).unwrap()
-            .filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "tmp"))
+        let leftovers = fs::read_dir(&dir)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|x| x == "tmp")
+            })
             .count();
         assert_eq!(leftovers, 0);
 
