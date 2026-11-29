@@ -1,0 +1,661 @@
+//! Runs the sync on its own thread: Plato sends commands, the worker answers with notices.
+
+use super::adapters::store::{JsonFileStore, STATE_FILE};
+use super::adapters::wire::HttpHub;
+use super::domain::adopt::adopt;
+use super::domain::ports::{Hub, HubError, StateStore};
+use super::domain::queue::{record_local, take_batch};
+use super::domain::types::{ClientState, LocalDoc, Plan, Reply, SyncOutcome, SyncResult};
+use crate::settings::ReaderHubSettings;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// How long a sync waits for Wi-Fi it asked for.
+pub const WIFI_WAIT: Duration = Duration::from_secs(45);
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Command {
+    Sync,
+    NetUp,
+    /// Plato's current view of the reader-hub documents.
+    Snapshot(Vec<LocalDoc>),
+    /// The document open on screen, if any.
+    SetOpen(Option<String>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Notice {
+    Status(StatusLine),
+    /// Turn Wi-Fi on (true) or back off (false).
+    WantWifi(bool),
+    /// A reply was adopted: Plato applies the plan and refreshes from the manifest.
+    Applied(Plan, Reply),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum StatusLine {
+    Syncing,
+    /// Local time, like "19 h 26".
+    SyncedAt(String),
+    /// Updates still queued.
+    Offline(usize),
+    Unreachable,
+    Unauthorized,
+}
+
+impl fmt::Display for StatusLine {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            StatusLine::Syncing => write!(f, "Synchronisation…"),
+            StatusLine::SyncedAt(t) => write!(f, "Synchronisé à {t}"),
+            StatusLine::Offline(n) => write!(f, "Hors ligne, {n} en attente"),
+            StatusLine::Unreachable => write!(f, "Serveur injoignable"),
+            StatusLine::Unauthorized => write!(f, "Jeton refusé"),
+        }
+    }
+}
+
+/// The flat name of a document's file in the library directory.
+pub fn file_name(id: &str, version: &str) -> String {
+    format!("{}-{}.epub", id, version.get(..12).unwrap_or(version))
+}
+
+/// Starts the worker with the real server and state file.
+pub fn spawn(
+    settings: ReaderHubSettings,
+    online: bool,
+    notices: impl Fn(Notice) + Send + 'static,
+) -> Sender<Command> {
+    let hub = HttpHub::new(&settings.url, &settings.token);
+    let store = JsonFileStore {
+        path: settings.library_path.join(STATE_FILE),
+    };
+    spawn_with(
+        hub,
+        store,
+        settings.library_path,
+        online,
+        WIFI_WAIT,
+        notices,
+    )
+}
+
+pub(crate) fn spawn_with(
+    hub: impl Hub + Send + 'static,
+    store: impl StateStore + Send + 'static,
+    dir: PathBuf,
+    online: bool,
+    wifi_wait: Duration,
+    notices: impl Fn(Notice) + Send + 'static,
+) -> Sender<Command> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        if let Err(e) = fs::create_dir_all(&dir) {
+            eprintln!("reader-hub: can't create {}: {}", dir.display(), e);
+        }
+        let mut w = Worker {
+            state: store.load(),
+            hub,
+            store,
+            dir,
+            open: None,
+            online,
+            wifi_wait,
+            notify: notices,
+            rx,
+        };
+        w.run();
+    });
+    tx
+}
+
+struct Worker<H, S, F> {
+    hub: H,
+    store: S,
+    dir: PathBuf,
+    state: ClientState,
+    open: Option<String>,
+    online: bool,
+    wifi_wait: Duration,
+    notify: F,
+    rx: Receiver<Command>,
+}
+
+impl<H: Hub, S: StateStore, F: Fn(Notice)> Worker<H, S, F> {
+    /// Commands are read only between passes and during the Wi-Fi wait: those sent while a
+    /// batch is in flight wait in the channel, so `record_local` never runs between
+    /// `take_batch` and the adoption of its reply.
+    fn run(&mut self) {
+        while let Ok(cmd) = self.rx.recv() {
+            let mut again = self.handle(cmd);
+            while again {
+                self.sync();
+                // Syncs received meanwhile coalesce into one more pass.
+                again = false;
+                while let Ok(cmd) = self.rx.try_recv() {
+                    again |= self.handle(cmd);
+                }
+            }
+        }
+    }
+
+    /// Applies a command; true if it asks for a sync.
+    fn handle(&mut self, cmd: Command) -> bool {
+        match cmd {
+            Command::Sync => return true,
+            Command::NetUp => self.online = true,
+            Command::SetOpen(id) => self.open = id,
+            Command::Snapshot(docs) => {
+                record_local(&mut self.state, &docs);
+                self.save();
+            }
+        }
+        false
+    }
+
+    fn sync(&mut self) {
+        let asked = !self.online;
+        if asked {
+            (self.notify)(Notice::WantWifi(true));
+            if !self.wait_for_wifi() {
+                self.finish(
+                    SyncResult::Offline,
+                    StatusLine::Offline(self.state.queue.len()),
+                );
+                (self.notify)(Notice::WantWifi(false));
+                return;
+            }
+        }
+        (self.notify)(Notice::Status(StatusLine::Syncing));
+        self.post();
+        if asked {
+            (self.notify)(Notice::WantWifi(false));
+            self.online = false;
+        }
+    }
+
+    /// Waits for `NetUp`, handling the other commands; a pass has not started yet.
+    fn wait_for_wifi(&mut self) -> bool {
+        let deadline = Instant::now() + self.wifi_wait;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.rx.recv_timeout(left) {
+                Ok(Command::NetUp) => {
+                    self.online = true;
+                    return true;
+                }
+                // This very pass will carry everything queued so far.
+                Ok(Command::Sync) => {}
+                Ok(cmd) => {
+                    self.handle(cmd);
+                }
+                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return false,
+            }
+        }
+    }
+
+    fn post(&mut self) {
+        let held = self.held();
+        let batch = take_batch(&self.state, &held);
+        let reply = match self.hub.sync(&batch) {
+            Ok(r) => r,
+            Err(HubError::Unauthorized) => {
+                return self.finish(SyncResult::Unauthorized, StatusLine::Unauthorized);
+            }
+            Err(HubError::Unreachable | HubError::Incomplete) => {
+                return self.finish(SyncResult::Unreachable, StatusLine::Unreachable);
+            }
+        };
+        let sent: Vec<String> = batch.updates.into_iter().map(|u| u.id).collect();
+        let manifest = reply.clone();
+        let plan = adopt(&mut self.state, &sent, reply, &held, self.open.as_deref());
+        self.save();
+        for (id, version) in &plan.download {
+            self.download(id, version);
+        }
+        (self.notify)(Notice::Applied(plan, manifest));
+        let at = chrono::Local::now().format("%-H h %M").to_string();
+        self.finish(SyncResult::Ok, StatusLine::SyncedAt(at));
+    }
+
+    /// Downloads to a `.part` file renamed once complete; a failure is fetched next time.
+    fn download(&self, id: &str, version: &str) {
+        let name = self.dir.join(file_name(id, version));
+        let mut part = name.clone().into_os_string();
+        part.push(".part");
+        let ok = self.hub.fetch(version, part.as_ref()).is_ok() && fs::rename(&part, &name).is_ok();
+        if !ok {
+            let _ = fs::remove_file(&part);
+        }
+    }
+
+    /// The documents of the last manifest whose file is in the library directory.
+    fn held(&self) -> BTreeMap<String, String> {
+        let Some(m) = &self.state.manifest else {
+            return BTreeMap::new();
+        };
+        m.documents
+            .iter()
+            .filter(|d| self.dir.join(file_name(&d.id, &d.file)).exists())
+            .map(|d| (d.id.clone(), d.file.clone()))
+            .collect()
+    }
+
+    fn finish(&mut self, result: SyncResult, status: StatusLine) {
+        self.state.last_sync = Some(SyncOutcome {
+            at: chrono::Local::now().to_rfc3339(),
+            result,
+        });
+        self.save();
+        (self.notify)(Notice::Status(status));
+    }
+
+    fn save(&self) {
+        if let Err(e) = self.store.save(&self.state) {
+            eprintln!("reader-hub: can't save the state: {}", e);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reader_hub::adapters::wire::parse_reply;
+    use crate::reader_hub::domain::fixtures::*;
+    use crate::reader_hub::domain::ports::HubError;
+    use crate::reader_hub::domain::queue::record_local;
+    use crate::reader_hub::domain::types::{Batch, ClientState, Kind, LocalStatus};
+    use std::collections::{BTreeSet, VecDeque};
+    use std::fs;
+    use std::io;
+    use std::path::Path;
+    use std::sync::mpsc::{self, Receiver};
+    use std::sync::{Arc, Mutex};
+
+    const FIXTURE: &str = include_str!("../../tests/fixtures/reader_hub/manifest.json");
+
+    fn fixture() -> Reply {
+        parse_reply(FIXTURE.as_bytes()).unwrap()
+    }
+
+    #[derive(Default)]
+    struct FakeHub {
+        /// Replies in order; the fixture once they run out.
+        replies: Mutex<VecDeque<Result<Reply, HubError>>>,
+        sent: Mutex<Vec<Batch>>,
+        /// Versions whose next download is cut mid-body.
+        cut: Mutex<BTreeSet<String>>,
+        /// Each sync signals the first sender, then waits on the receiver.
+        gate: Option<(Sender<()>, Mutex<Receiver<()>>)>,
+    }
+
+    impl Hub for Arc<FakeHub> {
+        fn sync(&self, batch: &Batch) -> Result<Reply, HubError> {
+            self.sent.lock().unwrap().push(batch.clone());
+            if let Some((entered, release)) = &self.gate {
+                entered.send(()).unwrap();
+                let _ = release.lock().unwrap().recv();
+            }
+            self.replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Ok(fixture()))
+        }
+
+        fn fetch(&self, version: &str, dest: &Path) -> Result<(), HubError> {
+            if self.cut.lock().unwrap().remove(version) {
+                fs::write(dest, "half").unwrap();
+                return Err(HubError::Unreachable);
+            }
+            fs::write(dest, format!("epub {version}")).unwrap();
+            Ok(())
+        }
+    }
+
+    impl StateStore for Arc<Mutex<ClientState>> {
+        fn load(&self) -> ClientState {
+            self.lock().unwrap().clone()
+        }
+        fn save(&self, state: &ClientState) -> io::Result<()> {
+            *self.lock().unwrap() = state.clone();
+            Ok(())
+        }
+    }
+
+    struct Rig {
+        tx: Sender<Command>,
+        notices: Receiver<Notice>,
+        hub: Arc<FakeHub>,
+        store: Arc<Mutex<ClientState>>,
+        dir: PathBuf,
+    }
+
+    fn rig(name: &str, state: ClientState, online: bool, wait: Duration, hub: FakeHub) -> Rig {
+        let dir = std::env::temp_dir().join(format!("reader-hub-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let hub = Arc::new(hub);
+        let store = Arc::new(Mutex::new(state));
+        let (ntx, notices) = mpsc::channel();
+        let tx = spawn_with(
+            hub.clone(),
+            store.clone(),
+            dir.clone(),
+            online,
+            wait,
+            move |n| {
+                let _ = ntx.send(n);
+            },
+        );
+        Rig {
+            tx,
+            notices,
+            hub,
+            store,
+            dir,
+        }
+    }
+
+    impl Rig {
+        fn send(&self, c: Command) {
+            self.tx.send(c).unwrap();
+        }
+
+        /// Stops the worker once it is idle; returns every notice it sent.
+        fn finish(self) -> (Vec<Notice>, ClientState, Arc<FakeHub>, PathBuf) {
+            drop(self.tx);
+            let notices = self.notices.iter().collect();
+            let state = self.store.lock().unwrap().clone();
+            (notices, state, self.hub, self.dir)
+        }
+    }
+
+    fn statuses(notices: &[Notice]) -> Vec<StatusLine> {
+        notices
+            .iter()
+            .filter_map(|n| match n {
+                Notice::Status(StatusLine::SyncedAt(_)) => {
+                    Some(StatusLine::SyncedAt(String::new()))
+                }
+                Notice::Status(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn synced() -> StatusLine {
+        StatusLine::SyncedAt(String::new())
+    }
+
+    /// A client holding doc "d" with one finished-reading update queued.
+    fn queued() -> ClientState {
+        let mut s = reading();
+        record_local(&mut s, &local(LocalStatus::Finished, Some(0.1)));
+        s
+    }
+
+    #[test]
+    fn status_line_is_french() {
+        assert_eq!(StatusLine::Syncing.to_string(), "Synchronisation…");
+        assert_eq!(
+            StatusLine::SyncedAt("19 h 26".into()).to_string(),
+            "Synchronisé à 19 h 26"
+        );
+        assert_eq!(
+            StatusLine::Offline(3).to_string(),
+            "Hors ligne, 3 en attente"
+        );
+        assert_eq!(StatusLine::Unreachable.to_string(), "Serveur injoignable");
+        assert_eq!(StatusLine::Unauthorized.to_string(), "Jeton refusé");
+        assert_eq!(file_name("d1", "0123456789abcdef"), "d1-0123456789ab.epub");
+        assert_eq!(file_name("d1", "v1"), "d1-v1.epub");
+    }
+
+    #[test]
+    fn worker_posts_queue_and_applies_reply() {
+        let r = rig("posts", reading(), true, WIFI_WAIT, FakeHub::default());
+        r.send(Command::Snapshot(local(LocalStatus::Finished, Some(0.1))));
+        r.send(Command::Sync);
+        let (notices, state, hub, dir) = r.finish();
+
+        let sent = hub.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].updates.len(), 1);
+        assert_eq!(sent[0].updates[0].kind, Kind::MarkRead);
+        assert!(sent[0].held.is_empty());
+        assert!(state.queue.is_empty());
+        assert_eq!(state.manifest, Some(fixture()));
+
+        let plan = notices.iter().find_map(|n| match n {
+            Notice::Applied(p, m) => Some((p.clone(), m.clone())),
+            _ => None,
+        });
+        let (plan, manifest) = plan.expect("Applied notice");
+        assert_eq!(manifest, fixture());
+        assert_eq!(
+            plan.download,
+            vec![("d1".into(), "v1".into()), ("d2".into(), "v2".into())]
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("d1-v1.epub")).unwrap(),
+            "epub v1"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("d2-v2.epub")).unwrap(),
+            "epub v2"
+        );
+        assert_eq!(statuses(&notices), vec![StatusLine::Syncing, synced()]);
+        assert!(!notices.iter().any(|n| matches!(n, Notice::WantWifi(_))));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn worker_keeps_queue_on_truncated_body() {
+        let hub = FakeHub::default();
+        hub.replies
+            .lock()
+            .unwrap()
+            .push_back(Err(HubError::Incomplete));
+        let before = queued();
+        let r = rig("truncated", before.clone(), true, WIFI_WAIT, hub);
+        r.send(Command::Sync);
+        let (notices, state, _, dir) = r.finish();
+        assert_eq!(state.queue, before.queue);
+        assert_eq!(state.docs, before.docs);
+        assert_eq!(
+            statuses(&notices),
+            vec![StatusLine::Syncing, StatusLine::Unreachable]
+        );
+        assert!(!notices.iter().any(|n| matches!(n, Notice::Applied(..))));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn worker_reports_unauthorized_on_401() {
+        let hub = FakeHub::default();
+        hub.replies
+            .lock()
+            .unwrap()
+            .push_back(Err(HubError::Unauthorized));
+        let before = queued();
+        let r = rig("unauthorized", before.clone(), true, WIFI_WAIT, hub);
+        r.send(Command::Sync);
+        let (notices, state, _, dir) = r.finish();
+        assert_eq!(state.queue, before.queue);
+        assert_eq!(
+            statuses(&notices),
+            vec![StatusLine::Syncing, StatusLine::Unauthorized]
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn worker_gives_up_without_network() {
+        let r = rig(
+            "offline",
+            queued(),
+            false,
+            Duration::from_millis(20),
+            FakeHub::default(),
+        );
+        r.send(Command::Sync);
+        let (notices, state, hub, dir) = r.finish();
+        assert_eq!(
+            notices,
+            vec![
+                Notice::WantWifi(true),
+                Notice::Status(StatusLine::Offline(1)),
+                Notice::WantWifi(false),
+            ]
+        );
+        assert!(hub.sent.lock().unwrap().is_empty());
+        assert_eq!(state.queue.len(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn worker_waits_for_netup() {
+        let r = rig("netup", queued(), false, WIFI_WAIT, FakeHub::default());
+        r.send(Command::Sync);
+        r.send(Command::NetUp);
+        let (notices, state, _, dir) = r.finish();
+        assert_eq!(notices.first(), Some(&Notice::WantWifi(true)));
+        assert_eq!(notices.last(), Some(&Notice::WantWifi(false)));
+        assert_eq!(statuses(&notices), vec![StatusLine::Syncing, synced()]);
+        assert!(state.queue.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn interrupted_download_is_refetched() {
+        let hub = FakeHub::default();
+        hub.cut.lock().unwrap().insert("v2".into());
+        let r = rig("refetch", ClientState::default(), true, WIFI_WAIT, hub);
+        r.send(Command::Sync);
+        r.send(Command::Sync);
+        let (notices, _, hub, dir) = r.finish();
+
+        let sent = hub.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2);
+        assert!(sent[0].held.is_empty());
+        assert_eq!(sent[1].held, [("d1".to_string(), "v1".to_string())].into());
+        let plans: Vec<Plan> = notices
+            .iter()
+            .filter_map(|n| match n {
+                Notice::Applied(p, _) => Some(p.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(plans[1].download, vec![("d2".into(), "v2".into())]);
+        assert_eq!(
+            fs::read_to_string(dir.join("d2-v2.epub")).unwrap(),
+            "epub v2"
+        );
+        let names: BTreeSet<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            ["d1-v1.epub".to_string(), "d2-v2.epub".to_string()].into()
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn interrupted_download_leaves_no_file() {
+        let hub = FakeHub::default();
+        hub.cut.lock().unwrap().insert("v2".into());
+        let r = rig("cut", ClientState::default(), true, WIFI_WAIT, hub);
+        r.send(Command::Sync);
+        let (notices, _, _, dir) = r.finish();
+        assert!(dir.join("d1-v1.epub").exists());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no .part, no d2");
+        assert_eq!(statuses(&notices), vec![StatusLine::Syncing, synced()]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn gated() -> (FakeHub, Receiver<()>, Sender<()>) {
+        let (entered_tx, entered) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        let hub = FakeHub {
+            gate: Some((entered_tx, Mutex::new(release_rx))),
+            ..FakeHub::default()
+        };
+        (hub, entered, release)
+    }
+
+    #[test]
+    fn syncs_coalesce() {
+        let (hub, entered, release) = gated();
+        let r = rig("coalesce", ClientState::default(), true, WIFI_WAIT, hub);
+        r.send(Command::Sync);
+        entered.recv().unwrap();
+        for _ in 0..3 {
+            r.send(Command::Sync);
+        }
+        release.send(()).unwrap();
+        entered.recv().unwrap();
+        drop(release);
+        let (_, _, hub, dir) = r.finish();
+        assert_eq!(hub.sent.lock().unwrap().len(), 2);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn snapshot_during_sync_is_applied_after() {
+        let (hub, entered, release) = gated();
+        let mut s = reading();
+        s.docs.get_mut("d").unwrap().last_write_id = "w0".into();
+        let r = rig("snapshot", s, true, WIFI_WAIT, hub);
+        r.send(Command::Snapshot(local(LocalStatus::Reading, Some(0.4))));
+        r.send(Command::Sync);
+        entered.recv().unwrap();
+        let in_flight = r.hub.sent.lock().unwrap()[0].updates[0].id.clone();
+        let reply = manifest(vec![doc(
+            "d",
+            server_state(1, "reading", 0.4, 4, &in_flight),
+        )]);
+        r.hub.replies.lock().unwrap().push_back(Ok(reply));
+        r.send(Command::Snapshot(local(LocalStatus::Reading, Some(0.5))));
+        release.send(()).unwrap();
+        drop(release);
+        let (_, state, hub, dir) = r.finish();
+
+        let sent = hub.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].updates.len(), 1);
+        assert_eq!(sent[0].updates[0].position, Some(pos(0.4)));
+        // Recorded after the reply: a new update on top of the adopted write.
+        assert_eq!(state.queue.len(), 1);
+        let u = &state.queue[0];
+        assert_eq!(u.position, Some(pos(0.5)));
+        assert_eq!(
+            (u.base_rev, u.prev_write_id.as_str()),
+            (4, in_flight.as_str())
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn open_document_is_not_downloaded() {
+        let r = rig(
+            "open",
+            ClientState::default(),
+            true,
+            WIFI_WAIT,
+            FakeHub::default(),
+        );
+        r.send(Command::SetOpen(Some("d2".into())));
+        r.send(Command::Sync);
+        let (_, _, _, dir) = r.finish();
+        assert!(dir.join("d1-v1.epub").exists());
+        assert!(!dir.join("d2-v2.epub").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

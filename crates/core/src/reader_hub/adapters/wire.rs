@@ -1,9 +1,12 @@
 //! JSON exchanged with reader-hub; field names match the server's `wire.go`.
 
 use crate::reader_hub::domain::adopt::adopt;
+use crate::reader_hub::domain::ports::{Hub, HubError};
 use crate::reader_hub::domain::types::{self as domain, Batch, ClientState, Plan, Reply};
+use reqwest::blocking::{Client, Response};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SyncRequest {
@@ -123,6 +126,62 @@ pub fn apply_reply(
 ) -> Result<Plan, ReplyError> {
     let reply = parse_reply(body)?;
     Ok(adopt(state, sent, reply, held, open))
+}
+
+/// The reader-hub server over HTTP.
+pub struct HttpHub {
+    client: Client,
+    url: String,
+    token: String,
+}
+
+impl HttpHub {
+    pub fn new(url: &str, token: &str) -> Self {
+        HttpHub {
+            // ponytail: one 30 s timeout covers downloads too; split it if big files time out.
+            client: Client::builder()
+                .timeout(std::time::Duration::from_secs(30))
+                .build()
+                .expect("HTTP client"),
+            url: url.trim_end_matches('/').to_string(),
+            token: token.to_string(),
+        }
+    }
+}
+
+/// 401/403 → Unauthorized; connection errors, timeouts and other non-2xx → Unreachable.
+fn checked(r: reqwest::Result<Response>) -> Result<Response, HubError> {
+    let r = r.map_err(|_| HubError::Unreachable)?;
+    match r.status().as_u16() {
+        401 | 403 => Err(HubError::Unauthorized),
+        _ if !r.status().is_success() => Err(HubError::Unreachable),
+        _ => Ok(r),
+    }
+}
+
+impl Hub for HttpHub {
+    fn sync(&self, batch: &Batch) -> Result<Reply, HubError> {
+        let r = self
+            .client
+            .post(format!("{}/api/v1/sync", self.url))
+            .bearer_auth(&self.token)
+            .json(&SyncRequest::from(batch))
+            .send();
+        let body = checked(r)?.bytes().map_err(|_| HubError::Unreachable)?;
+        parse_reply(&body).map_err(|_| HubError::Incomplete)
+    }
+
+    fn fetch(&self, version: &str, dest: &Path) -> Result<(), HubError> {
+        let r = self
+            .client
+            .get(format!("{}/api/v1/files/{}", self.url, version))
+            .bearer_auth(&self.token)
+            .send();
+        let mut r = checked(r)?;
+        let mut f = std::fs::File::create(dest).map_err(|_| HubError::Unreachable)?;
+        r.copy_to(&mut f).map_err(|_| HubError::Unreachable)?;
+        f.sync_all().map_err(|_| HubError::Unreachable)
+    }
 }
 
 impl From<&Batch> for SyncRequest {
@@ -397,5 +456,118 @@ mod tests {
                 "held": {"d": "v1"},
             })
         );
+    }
+
+    /// Serves `response` to one request on a local port; yields the request received.
+    fn serve(response: Vec<u8>) -> (String, std::sync::mpsc::Receiver<String>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let (mut head, mut len) = (String::new(), 0);
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap();
+                }
+                head.push_str(&line);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body).unwrap();
+            head.push_str(&String::from_utf8(body).unwrap());
+            reader.get_mut().write_all(&response).unwrap();
+            tx.send(head).unwrap();
+        });
+        (url, rx)
+    }
+
+    fn http(status: &str, body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    fn batch() -> Batch {
+        Batch {
+            updates: vec![],
+            held: held(),
+        }
+    }
+
+    #[test]
+    fn http_sync_posts_batch_with_bearer() {
+        let (url, req) = serve(http("200 OK", FIXTURE));
+        let reply = HttpHub::new(&url, "tok").sync(&batch()).unwrap();
+        assert_eq!(reply, parse_reply(FIXTURE.as_bytes()).unwrap());
+        let req = req.recv().unwrap();
+        assert!(req.starts_with("POST /api/v1/sync HTTP/1.1\r\n"), "{req}");
+        assert!(req
+            .to_ascii_lowercase()
+            .contains("authorization: bearer tok\r\n"));
+        assert!(
+            req.ends_with(r#"{"updates":[],"held":{"d":"v1"}}"#),
+            "{req}"
+        );
+    }
+
+    #[test]
+    fn http_statuses_map_to_hub_errors() {
+        for (status, err) in [
+            ("401 Unauthorized", HubError::Unauthorized),
+            ("403 Forbidden", HubError::Unauthorized),
+            ("500 Internal Server Error", HubError::Unreachable),
+        ] {
+            let (url, _req) = serve(http(status, ""));
+            assert_eq!(HttpHub::new(&url, "t").sync(&batch()), Err(err), "{status}");
+        }
+        let (url, _req) = serve(http("200 OK", &FIXTURE[..FIXTURE.len() / 2]));
+        assert_eq!(
+            HttpHub::new(&url, "t").sync(&batch()),
+            Err(HubError::Incomplete)
+        );
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        assert_eq!(
+            HttpHub::new(&url, "t").sync(&batch()),
+            Err(HubError::Unreachable)
+        );
+    }
+
+    #[test]
+    fn http_fetch_downloads_or_fails_on_cut_body() {
+        let dir = std::env::temp_dir().join(format!("reader-hub-fetch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("f.part");
+
+        let (url, req) = serve(http("200 OK", "epub bytes"));
+        HttpHub::new(&url, "tok").fetch("v1", &dest).unwrap();
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "epub bytes");
+        let req = req.recv().unwrap();
+        assert!(
+            req.starts_with("GET /api/v1/files/v1 HTTP/1.1\r\n"),
+            "{req}"
+        );
+        assert!(req
+            .to_ascii_lowercase()
+            .contains("authorization: bearer tok\r\n"));
+
+        let cut =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nhalf".to_vec();
+        let (url, _req) = serve(cut);
+        assert_eq!(
+            HttpHub::new(&url, "t").fetch("v1", &dest),
+            Err(HubError::Unreachable)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

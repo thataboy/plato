@@ -2,6 +2,7 @@
 
 pub mod adapters;
 pub mod domain;
+pub mod worker;
 
 #[cfg(test)]
 mod tests {
