@@ -6,7 +6,11 @@ use super::types::{
 };
 
 /// Queues `url` to be saved to Readeck by the next sync.
+/// A link already waiting is not queued twice (a second tap would create a duplicate bookmark).
 pub fn record_save(state: &mut ClientState, url: &str) {
+    if state.saves.iter().any(|q| q.url == url) {
+        return;
+    }
     state.saves.push(SaveRequest {
         id: new_id(),
         url: url.to_string(),
@@ -183,6 +187,15 @@ mod tests {
         assert_eq!(u.position, Some(pos(0.5)));
         assert_eq!((u.base_rev, u.prev_write_id.as_str()), (3, "w0"));
         assert_eq!(s.docs["d"].last_write_id, u.id);
+    }
+
+    #[test]
+    fn a_link_already_queued_is_not_queued_again() {
+        let mut s = ClientState::default();
+        record_save(&mut s, "https://a.example/1");
+        record_save(&mut s, "https://a.example/1");
+        record_save(&mut s, "https://a.example/2");
+        assert_eq!(s.saves.len(), 2);
     }
 
     #[test]
