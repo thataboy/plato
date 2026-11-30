@@ -9,6 +9,22 @@ use std::collections::BTreeMap;
 pub struct Batch {
     pub updates: Vec<Update>,
     pub held: BTreeMap<String, String>,
+    pub saves: Vec<SaveRequest>,
+}
+
+/// A link to save to Readeck, queued until the server answers it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SaveRequest {
+    pub id: String,
+    pub url: String,
+}
+
+/// The server's answer to a `SaveRequest`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SaveResult {
+    pub id: String,
+    /// Why it was refused; None if saved.
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -48,6 +64,9 @@ pub struct Reply {
     pub groups: Vec<GroupDef>,
     pub documents: Vec<ServerDoc>,
     pub tokens: BTreeMap<String, i64>,
+    /// The saves handled; the others are not yet.
+    #[serde(default)]
+    pub saves: Vec<SaveResult>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -111,6 +130,8 @@ pub struct ServerState {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ClientState {
     pub queue: Vec<Update>,
+    #[serde(default)]
+    pub saves: Vec<SaveRequest>,
     pub docs: BTreeMap<String, DocState>,
     pub tokens: BTreeMap<String, i64>,
     pub manifest: Option<Reply>,
@@ -199,8 +220,12 @@ mod tests {
         let state = ClientState { manifest: Some(manifest()), ..ClientState::default() };
         let mut v = serde_json::to_value(&state).unwrap();
         without_group_keys(&mut v["manifest"]);
+        v.as_object_mut().unwrap().remove("saves");
+        v["manifest"].as_object_mut().unwrap().remove("saves");
         let old: ClientState = serde_json::from_value(v).unwrap();
+        assert!(old.saves.is_empty());
         let m = old.manifest.unwrap();
+        assert!(m.saves.is_empty());
         assert!(m.groups.is_empty());
         assert_eq!(m.libraries.len(), 2);
         assert!(m.documents.iter().all(|d| d.series.is_empty() && d.series_index == 0.0));

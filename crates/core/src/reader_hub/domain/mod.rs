@@ -67,6 +67,7 @@ pub(crate) mod fixtures {
             groups: vec![],
             documents: docs,
             tokens: BTreeMap::new(),
+            saves: vec![],
         }
     }
 
