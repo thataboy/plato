@@ -990,7 +990,8 @@ impl Home {
                 EntryKind::RadioButton(lib.name.clone(), EntryId::LoadLibrary(index), index == selected_library)
             }).collect();
 
-            let database = if library_settings.mode == LibraryMode::Database {
+            // Reader hub's library is kept by the sync: importing or flushing it by hand is useless.
+            let database = if library_settings.mode == LibraryMode::Database && !reader_hub::is_active(context) {
                 vec![EntryKind::Command("Import".to_string(), EntryId::Import),
                      EntryKind::Command("Flush".to_string(), EntryId::Flush)]
             } else {
