@@ -81,6 +81,14 @@ impl<'a> Item<'a> {
     }
 }
 
+/// Directories sorted case- and accent-insensitively, ties broken by path.
+fn display_order(dirs: &BTreeSet<PathBuf>) -> Vec<&PathBuf> {
+    let key = |p: &PathBuf| crate::document::asciify(&p.file_name().unwrap_or_default().to_string_lossy()).to_lowercase();
+    let mut v: Vec<&PathBuf> = dirs.iter().collect();
+    v.sort_by_cached_key(|p| (key(p), (*p).clone()));
+    v
+}
+
 impl DirectoriesBar {
     pub fn new<P: AsRef<Path>>(rect: Rectangle, path: P) -> DirectoriesBar {
         DirectoriesBar {
@@ -153,6 +161,9 @@ impl DirectoriesBar {
                          (x_height + vertical_padding / 2)) as usize;
         let layout = Layout { x_height, padding, max_line_width, max_lines };
         
+        let ordered = display_order(directories);
+        let directories = ordered.as_slice();
+
         let pages_count = self.pages.len();
         self.pages.clear();
         self.selection_page = None;
@@ -185,7 +196,7 @@ impl DirectoriesBar {
         });
     }
 
-    fn make_page<'a>(&self, start_index: usize, layout: &Layout, directories: &'a BTreeSet<PathBuf>, font: &mut Font) -> Page<'a> {
+    fn make_page<'a>(&self, start_index: usize, layout: &Layout, directories: &'a [&'a PathBuf], font: &mut Font) -> Page<'a> {
         let Layout { padding, max_line_width, max_lines, .. } = *layout;
         let mut end_index = start_index;
         let mut line = Line::default();
@@ -198,7 +209,7 @@ impl DirectoriesBar {
                                          width: pixmap.width as i32 });
         }
 
-        for dir in directories.iter().skip(start_index) {
+        for dir in directories.iter().skip(start_index).copied() {
             let mut dir_width = font.plan(dir.file_name().unwrap().to_string_lossy(),
                                           None,
                                           None).width;
@@ -292,7 +303,7 @@ impl DirectoriesBar {
         page
     }
 
-    fn make_children(&self, page: &Page, layout: &Layout, current_directory: &Path, directories: &BTreeSet<PathBuf>, has_selection: &mut bool) -> Vec<Box<dyn View>> {
+    fn make_children(&self, page: &Page, layout: &Layout, current_directory: &Path, directories: &[&PathBuf], has_selection: &mut bool) -> Vec<Box<dyn View>> {
         let mut children = Vec::new();
         let Layout { x_height, padding, max_line_width, max_lines } = *layout;
         let background = TEXT_BUMP_SMALL[0];
@@ -487,5 +498,19 @@ impl View for DirectoriesBar {
 
     fn id(&self) -> Id {
         self.id
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_order_folds_case_and_accents() {
+        let dirs: BTreeSet<PathBuf> = ["ARTICLE 19", "Adam", "zola", "Émile"]
+            .iter().map(|n| PathBuf::from("/lib").join(n)).collect();
+        let names: Vec<_> = display_order(&dirs).iter()
+            .map(|p| p.file_name().unwrap().to_str().unwrap().to_string()).collect();
+        assert_eq!(names, ["Adam", "ARTICLE 19", "Émile", "zola"]);
     }
 }
