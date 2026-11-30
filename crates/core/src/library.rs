@@ -39,8 +39,9 @@ pub struct Library {
 /// Only honoured in database mode; filesystem mode lists the disk as usual.
 #[derive(Debug, Clone, Default)]
 pub struct VirtualDirs {
-    /// (library name, relative paths of its documents in rank order), in display order.
-    pub order: Vec<(String, Vec<PathBuf>)>,
+    /// (relative directory path, relative paths of its documents in rank order), in display
+    /// order. A directory is `<library>` or `<group>/<library>`.
+    pub order: Vec<(PathBuf, Vec<PathBuf>)>,
 }
 
 impl Library {
@@ -137,24 +138,24 @@ impl Library {
         self.virtual_dirs = dirs;
     }
 
-    /// `list` with virtual directories: `home` holds one directory per library and every
-    /// document once (first library, then rank); `home/<name>` holds that library's documents
-    /// in rank order. Nothing else exists.
+    /// `list` with virtual directories: a directory holds the next components of the
+    /// libraries under it, and every document of the libraries in or under it once (first
+    /// library, then rank). So `home` holds every document once, `home/<group>` the union of
+    /// its libraries, and `home/<library>` that library's documents in rank order. Nothing
+    /// else exists.
     fn list_virtual(&self, vd: &VirtualDirs, prefix: &Path, query: Option<&BookQuery>, skip_files: bool) -> (Vec<Info>, BTreeSet<PathBuf>) {
         let relat = prefix.strip_prefix(&self.home).unwrap_or(prefix);
         let (mut dirs, mut files) = (BTreeSet::new(), Vec::new());
-        let at_home = relat.as_os_str().is_empty();
-        if at_home {
-            dirs.extend(vd.order.iter().map(|(name, _)| prefix.join(name)));
+        for (dir, _) in &vd.order {
+            if let Some(next) = dir.strip_prefix(relat).ok().and_then(|rest| rest.components().next()) {
+                dirs.insert(prefix.join(next));
+            }
         }
         if skip_files {
             return (files, dirs);
         }
         let mut seen = FxHashSet::default();
-        for (name, paths) in &vd.order {
-            if !at_home && relat != Path::new(name) {
-                continue;
-            }
+        for (_, paths) in vd.order.iter().filter(|(dir, _)| dir.starts_with(relat)) {
             for path in paths {
                 if !seen.insert(path) {
                     continue;
@@ -942,7 +943,7 @@ mod tests {
     fn vd(entries: &[(&str, &[&str])]) -> VirtualDirs {
         VirtualDirs {
             order: entries.iter()
-                .map(|(n, ps)| (n.to_string(), ps.iter().map(PathBuf::from).collect()))
+                .map(|(n, ps)| (PathBuf::from(n), ps.iter().map(PathBuf::from).collect()))
                 .collect(),
         }
     }
@@ -958,6 +959,24 @@ mod tests {
         let (_, dirs) = lib.list(&lib.home, None, true);
         let expected: BTreeSet<PathBuf> = ["Readeck", "Other"].iter().map(|n| lib.home.join(n)).collect();
         assert_eq!(dirs, expected);
+    }
+
+    #[test]
+    fn grouped_dirs_at_home_and_in_group() {
+        let (_home, mut lib) = library("grouped_dirs_at_home_and_in_group", &["a", "b", "c", "d"]);
+        lib.set_virtual_dirs(Some(vd(&[("Readeck", &["d"]), ("Auteurs/A", &["c", "a"]), ("Auteurs/B", &["b", "a"])])));
+        let set = |ns: &[&str]| -> BTreeSet<PathBuf> { ns.iter().map(|n| lib.home.join(n)).collect() };
+
+        let (_, dirs) = lib.list(&lib.home, None, true);
+        assert_eq!(dirs, set(&["Readeck", "Auteurs"]));
+
+        let (files, dirs) = lib.list(lib.home.join("Auteurs"), None, false);
+        assert_eq!(dirs, set(&["Auteurs/A", "Auteurs/B"]));
+        assert_eq!(names(&files), ["c", "a", "b"]);
+
+        let (files, dirs) = lib.list(lib.home.join("Auteurs/A"), None, false);
+        assert!(dirs.is_empty());
+        assert_eq!(names(&files), ["c", "a"]);
     }
 
     #[test]

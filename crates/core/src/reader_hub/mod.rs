@@ -24,6 +24,20 @@ pub(crate) mod test_support {
         parse_reply(MANIFEST.as_bytes()).unwrap()
     }
 
+    /// Removes the keys added with collection groups from a manifest (or `Reply`) JSON, as an
+    /// older server, or the state file of an older client, has it.
+    pub(crate) fn without_group_keys(v: &mut serde_json::Value) {
+        v.as_object_mut().unwrap().remove("groups");
+        for l in v["libraries"].as_array_mut().unwrap() {
+            l.as_object_mut().unwrap().remove("group");
+        }
+        for d in v["documents"].as_array_mut().unwrap() {
+            let d = d.as_object_mut().unwrap();
+            d.remove("series");
+            d.remove("series_index");
+        }
+    }
+
     /// An empty directory, removed when dropped.
     pub(crate) struct TempDir(PathBuf);
 

@@ -5,7 +5,7 @@ use crate::library::{Library, VirtualDirs};
 use crate::metadata::{Info, ReaderInfo, SimpleStatus};
 use crate::reader_hub::domain::file_name;
 use crate::reader_hub::domain::types::{LocalStatus, NativeDoc, NativePlan, Reply, ServerDoc};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub fn info_from_manifest_document(doc: &ServerDoc) -> Info {
@@ -14,6 +14,8 @@ pub fn info_from_manifest_document(doc: &ServerDoc) -> Info {
         author: if doc.authors.is_empty() { doc.site.clone() } else { doc.authors.join(", ") },
         language: doc.lang.clone(),
         identifier: doc.id.clone(),
+        series: doc.series.clone(),
+        number: if doc.series_index == 0.0 { String::new() } else { format!("{}", doc.series_index) },
         ..Info::default()
     };
     if let Ok(added) = chrono::DateTime::parse_from_rfc3339(&doc.added_at) {
@@ -81,11 +83,11 @@ pub fn apply(lib: &mut Library, plan: &NativePlan, manifest: &Reply, open: Optio
         // Already listed, or imported by Plato from the EPUB: the manifest's metadata wins.
         let fp = lib.paths.get(Path::new(path)).copied();
         if let Some(old) = fp.and_then(|fp| lib.db.get_mut(&fp)) {
-            if (&old.title, &old.author, &old.language, &old.identifier)
-                != (&info.title, &info.author, &info.language, &info.identifier)
+            if (&old.title, &old.author, &old.language, &old.identifier, &old.series, &old.number)
+                != (&info.title, &info.author, &info.language, &info.identifier, &info.series, &info.number)
             {
-                (old.title, old.author, old.language, old.identifier) =
-                    (info.title, info.author, info.language, info.identifier);
+                (old.title, old.author, old.language, old.identifier, old.series, old.number) =
+                    (info.title, info.author, info.language, info.identifier, info.series, info.number);
                 lib.has_db_changed = true;
             }
             continue;
@@ -161,22 +163,54 @@ pub fn set_status(lib: &mut Library, manifest: &Reply, id: &str, status: LocalSt
     lib.set_status(&path, status);
 }
 
-/// The manifest's libraries, each listing its documents in rank order.
+/// The manifest's libraries, each listing its documents in rank order. A library in a known
+/// group is `<group>/<library>`, any other `<library>`. Names are made safe for a path, and
+/// unique among lone libraries and groups at the top, and among a group's libraries inside it.
 pub fn virtual_dirs(manifest: &Reply) -> VirtualDirs {
+    let mut top = HashSet::new();
+    // Group ID → (its directory, the names taken in it), from its first library on.
+    let mut groups: HashMap<&str, (String, HashSet<String>)> = HashMap::new();
     let order = manifest
         .libraries
         .iter()
         .map(|l| {
+            let dir = match manifest.groups.iter().find(|g| g.id == l.group) {
+                None => PathBuf::from(unique(safe(&l.name), &mut top)),
+                Some(g) => {
+                    let (name, taken) = groups
+                        .entry(&g.id)
+                        .or_insert_with(|| (unique(safe(&g.name), &mut top), HashSet::new()));
+                    Path::new(name).join(unique(safe(&l.name), taken))
+                }
+            };
             let mut docs: Vec<_> = manifest
                 .documents
                 .iter()
                 .filter_map(|d| d.ranks.get(&l.id).map(|&rank| (rank, file_name(&d.id, &d.file))))
                 .collect();
             docs.sort();
-            (l.name.clone(), docs.into_iter().map(|(_, p)| PathBuf::from(p)).collect())
+            (dir, docs.into_iter().map(|(_, p)| PathBuf::from(p)).collect())
         })
         .collect();
     VirtualDirs { order }
+}
+
+/// One path component, never a parent, a current directory or a separator: virtual paths never
+/// touch the disk, but `Path` would fold `Group/.` and climb out of `Group/..`.
+fn safe(name: &str) -> String {
+    match name {
+        "." => "\u{2024}".to_string(),
+        ".." => "\u{2025}".to_string(),
+        _ => name.replace('/', "\u{2215}"),
+    }
+}
+
+/// `name`, or `name (2)`, `name (3)`… the first not yet in `taken`, which it is added to.
+fn unique(name: String, taken: &mut HashSet<String>) -> String {
+    if taken.insert(name.clone()) {
+        return name;
+    }
+    (2..).map(|n| format!("{name} ({n})")).find(|c| taken.insert(c.clone())).unwrap()
 }
 
 fn entry<'a>(lib: &'a Library, path: &str) -> Option<&'a Info> {
@@ -195,6 +229,7 @@ fn is_ours(info: &Info) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reader_hub::domain::types::{GroupDef, LibraryDef};
     use crate::reader_hub::test_support::{manifest, TempDir, ARTICLE};
     use crate::settings::LibraryMode;
     use chrono::{DateTime, Local};
@@ -215,9 +250,77 @@ mod tests {
         assert_eq!(info.added, added.with_timezone(&Local).naive_local());
         assert!(info.reader.is_none());
 
+        assert_eq!((&*info.series, &*info.number), ("Arsène Lupin", "2.5"));
+
         // No author: the site stands in.
         let info = super::info_from_manifest_document(&m.documents[1]);
         assert_eq!(info.author, "example.org");
+        assert_eq!((&*info.series, &*info.number), ("", ""));
+    }
+
+    /// The fixture's manifest with these groups (id, name) and libraries (id, name, group).
+    fn with_libraries(groups: &[(&str, &str)], libraries: &[(&str, &str, &str)]) -> Reply {
+        let mut m = manifest();
+        m.groups = groups.iter().map(|(id, name)| GroupDef { id: id.to_string(), name: name.to_string() }).collect();
+        m.libraries = libraries
+            .iter()
+            .map(|(id, name, group)| LibraryDef {
+                id: id.to_string(),
+                name: name.to_string(),
+                sources: vec![],
+                labels: vec![],
+                status: String::new(),
+                sort: vec![],
+                group: group.to_string(),
+            })
+            .collect();
+        m
+    }
+
+    fn dir_paths(m: &Reply) -> Vec<PathBuf> {
+        virtual_dirs(m).order.into_iter().map(|(p, _)| p).collect()
+    }
+
+    fn paths(ps: &[&str]) -> Vec<PathBuf> {
+        ps.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn virtual_dirs_nest_grouped_collections() {
+        let m = with_libraries(&[("g", "Auteurs")], &[("readeck", "Readeck", ""), ("g:A", "A", "g"), ("g:B", "B", "g")]);
+        let vd = virtual_dirs(&m);
+        let got: Vec<_> = vd.order.iter().map(|(p, _)| p.clone()).collect();
+        assert_eq!(got, paths(&["Readeck", "Auteurs/A", "Auteurs/B"]));
+        assert_eq!(vd.order[1].1, paths(&["d1-v1.epub"]));
+    }
+
+    #[test]
+    fn virtual_dirs_names_are_safe_and_unique() {
+        let m = with_libraries(
+            &[("v", "Veille")],
+            &[("veille", "Veille", ""), ("v:ci/cd", "ci/cd", "v"), ("v:ci/cd2", "ci/cd", "v"), ("v:.", ".", "v"), ("v:..", "..", "v")],
+        );
+        assert_eq!(dir_paths(&m), paths(&["Veille", "Veille (2)/ci∕cd", "Veille (2)/ci∕cd (2)", "Veille (2)/․", "Veille (2)/‥"]));
+    }
+
+    #[test]
+    fn virtual_dirs_drop_group_without_collections() {
+        // An empty group takes no directory nor name; an unknown group leaves its collection lone.
+        let m = with_libraries(&[("e", "Vide")], &[("vide", "Vide", ""), ("x:A", "A", "x")]);
+        assert_eq!(dir_paths(&m), paths(&["Vide", "A"]));
+    }
+
+    #[test]
+    fn apply_updates_series_of_existing_entry() {
+        let (_home, mut lib) = library("series");
+        let m = manifest();
+        copy(&lib, "d1-v1.epub", 0);
+        let mut info = super::info_from_manifest_document(&m.documents[0]);
+        (info.series, info.number) = (String::new(), String::new());
+        lib.add_document(info);
+        apply(&mut lib, &NativePlan::default(), &m, None);
+        let d1 = entry(&lib, "d1-v1.epub").unwrap();
+        assert_eq!((&*d1.series, &*d1.number), ("Arsène Lupin", "2.5"));
     }
 
     #[test]
