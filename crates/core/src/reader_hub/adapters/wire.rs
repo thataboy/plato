@@ -297,7 +297,9 @@ impl From<Manifest> for Reply {
                 .into_iter()
                 .map(|s| domain::SaveResult {
                     id: s.id,
-                    error: (!s.ok).then(|| s.error.unwrap_or_default()),
+                    error: (!s.ok).then(|| {
+                        s.error.filter(|e| !e.is_empty()).unwrap_or_else(|| "erreur inconnue".into())
+                    }),
                 })
                 .collect(),
         }
@@ -414,7 +416,7 @@ mod tests {
             [
                 result("a", None),
                 result("b", Some("Readeck n'est pas configuré")),
-                result("c", Some("")),
+                result("c", Some("erreur inconnue")),
             ]
         );
     }

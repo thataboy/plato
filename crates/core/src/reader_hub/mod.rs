@@ -2,6 +2,7 @@
 
 pub mod adapters;
 pub mod domain;
+pub mod qr;
 pub mod ui;
 pub mod worker;
 

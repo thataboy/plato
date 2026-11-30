@@ -68,6 +68,8 @@ use crate::geom::{Point, Vec2, Rectangle, Boundary, CornerSpec, BorderSpec};
 use crate::geom::{Dir, DiagDir, CycleDir, LinearDir, Axis, Region, halves};
 use crate::color::{BLACK, WHITE, GRAY03, GRAY10};
 use crate::context::Context;
+use crate::reader_hub;
+use crate::reader_hub::qr::QrOverlay;
 
 const HISTORY_SIZE: usize = 32;
 const RECT_DIST_JITTER: f32 = 24.0;
@@ -4081,7 +4083,16 @@ impl View for Reader {
                             hub.send(Event::GoTo(location)).ok();
                         } else {
                             if link.text.starts_with("https:") || link.text.starts_with("http:") {
-                                if let Some(path) = context.settings.external_urls_queue.as_ref() {
+                                if context.reader_hub.is_some() {
+                                    let entries = vec![
+                                        EntryKind::Command("Afficher le QR code".to_string(), EntryId::ShowQrCode(link.text.clone())),
+                                        EntryKind::Command("Ajouter à Readeck".to_string(), EntryId::SaveToReadeck(link.text.clone())),
+                                    ];
+                                    let radius = scale_by_dpi(24.0, CURRENT_DEVICE.dpi) as i32;
+                                    let menu = Menu::new(Rectangle::from_disk(center, radius), ViewId::LinkMenu, MenuKind::Contextual, entries, context);
+                                    rq.add(RenderData::new(menu.id(), *menu.rect(), UpdateMode::Gui));
+                                    self.children.push(Box::new(menu) as Box<dyn View>);
+                                } else if let Some(path) = context.settings.external_urls_queue.as_ref() {
                                     if let Ok(mut file) = OpenOptions::new().create(true)
                                                                             .append(true)
                                                                             .open(path) {
@@ -4845,6 +4856,17 @@ impl View for Reader {
                     self.update_annotations();
                 }
 
+                true
+            },
+            Event::Select(EntryId::ShowQrCode(ref url)) => {
+                if let Some(qr) = QrOverlay::new(self.rect, url.clone(), rq) {
+                    self.children.push(Box::new(qr) as Box<dyn View>);
+                }
+                true
+            },
+            Event::Select(EntryId::SaveToReadeck(ref url)) => {
+                reader_hub::ui::save_link(context, url);
+                hub.send(Event::Notify("Lien gardé, envoi à la prochaine synchronisation".to_string())).ok();
                 true
             },
             Event::Select(EntryId::DefineSelection) => {
