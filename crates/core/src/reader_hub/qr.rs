@@ -7,7 +7,7 @@ use crate::font::{font_from_style, Fonts, NORMAL_STYLE};
 use crate::framebuffer::{Framebuffer, UpdateMode};
 use crate::geom::Rectangle;
 use crate::gesture::GestureEvent;
-use crate::input::{ButtonStatus, DeviceEvent};
+use crate::input::{ButtonCode, ButtonStatus, DeviceEvent};
 use crate::view::{Bus, Event, Hub, Id, RenderData, RenderQueue, View, ViewId, ID_FEEDER};
 use qrcode::{Color, EcLevel, QrCode};
 
@@ -25,6 +25,15 @@ fn matrix(url: &str) -> Option<(usize, Vec<bool>)> {
 /// Pixels per module, so that `side` modules and the quiet zone fit in `px`.
 fn module_px(px: i32, side: usize) -> i32 {
     px / (side as i32 + 2 * QUIET)
+}
+
+/// Whether `evt` closes the overlay: the last event of a tap or of a page button press, so
+/// that nothing of that touch or press is left to reach the view under it once it is gone.
+/// The reader turns the page on `Released`; keys a touchscreen reports with its touches
+/// reach views as `Raw` buttons, at the touch's start.
+fn closes(evt: &Event) -> bool {
+    matches!(evt, Event::Gesture(GestureEvent::Tap(..))
+        | Event::Device(DeviceEvent::Button { code: ButtonCode::Backward | ButtonCode::Forward, status: ButtonStatus::Released, .. }))
 }
 
 /// Covers the screen; a tap anywhere closes it.
@@ -49,19 +58,10 @@ impl QrOverlay {
 
 impl View for QrOverlay {
     fn handle_event(&mut self, evt: &Event, hub: &Hub, _bus: &mut Bus, _rq: &mut RenderQueue, _context: &mut Context) -> bool {
-        match *evt {
-            Event::Gesture(GestureEvent::Tap(..)) => {
-                hub.send(Event::Close(ViewId::QrCode)).ok();
-                true
-            }
-            // A page button closes the code instead of turning the page behind it.
-            Event::Device(DeviceEvent::Button { status: ButtonStatus::Pressed, .. }) => {
-                hub.send(Event::Close(ViewId::QrCode)).ok();
-                true
-            }
-            Event::Gesture(..) | Event::Device(DeviceEvent::Finger { .. } | DeviceEvent::Button { .. }) => true,
-            _ => false,
+        if closes(evt) {
+            hub.send(Event::Close(ViewId::QrCode)).ok();
         }
+        matches!(evt, Event::Gesture(..) | Event::Device(DeviceEvent::Finger { .. } | DeviceEvent::Button { .. }))
     }
 
     fn render(&self, fb: &mut dyn Framebuffer, _rect: Rectangle, fonts: &mut Fonts) {
@@ -125,6 +125,17 @@ impl View for QrOverlay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closes_at_the_end_of_a_tap_or_a_page_button_press_only() {
+        let button = |code, status| Event::Device(DeviceEvent::Button { time: 0.0, code, status });
+        assert!(closes(&Event::Gesture(GestureEvent::Tap(pt!(1, 2)))));
+        assert!(closes(&button(ButtonCode::Forward, ButtonStatus::Released)));
+        assert!(closes(&button(ButtonCode::Backward, ButtonStatus::Released)));
+        assert!(!closes(&button(ButtonCode::Forward, ButtonStatus::Pressed)));
+        assert!(!closes(&button(ButtonCode::Raw(325), ButtonStatus::Pressed)));
+        assert!(!closes(&button(ButtonCode::Raw(325), ButtonStatus::Released)));
+    }
 
     #[test]
     fn known_url_matrix_and_module_size() {
