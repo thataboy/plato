@@ -546,7 +546,7 @@ fn main() -> Result<(), Error> {
                 Event::Select(EntryId::About) => {
                     let dialog = Dialog::new(ViewId::AboutDialog,
                                              None,
-                                             format!("Plato {}", env!("CARGO_PKG_VERSION")),
+                                             plato_core::view::common::about_text(),
                                              &mut context);
                     rq.add(RenderData::new(dialog.id(), *dialog.rect(), UpdateMode::Gui));
                     view.children_mut().push(Box::new(dialog) as Box<dyn View>);
