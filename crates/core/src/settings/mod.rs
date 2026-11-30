@@ -138,7 +138,8 @@ pub struct Settings {
     pub save_to_library: Option<String>,
     pub wikipedia_languages: Vec<String>,
     pub languages: Vec<String>,
-    #[serde(skip_serializing_if = "no_persisted_library", serialize_with = "persisted_libraries")]
+    // Always written, even empty: a missing list would bring back the default libraries.
+    #[serde(serialize_with = "persisted_libraries")]
     pub libraries: Vec<LibrarySettings>,
     pub intermissions: Intermissions,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -198,10 +199,6 @@ pub struct LibrarySettings {
     /// Declared at startup (the reader-hub library), never saved.
     #[serde(skip)]
     pub transient: bool,
-}
-
-fn no_persisted_library(libraries: &[LibrarySettings]) -> bool {
-    libraries.iter().all(|l| l.transient)
 }
 
 fn persisted_libraries<S: serde::Serializer>(libraries: &[LibrarySettings], s: S) -> Result<S::Ok, S::Error> {

@@ -100,6 +100,13 @@ mod tests {
         assert!(saved.contains("Mine") && !saved.contains("Reader hub"), "{saved}");
 
         s.libraries.remove(0);
-        assert!(!toml::to_string(&s).unwrap().contains("[[libraries]]"));
+        let saved = toml::to_string(&s).unwrap();
+        assert!(!saved.contains("[[libraries]]"), "{saved}");
+        // Reader hub alone: an empty list is saved, so that Plato's default libraries
+        // (On Board, Removable…) don't come back on the next start.
+        let mut again: Settings = toml::from_str(&saved).unwrap();
+        assert!(again.libraries.is_empty(), "{saved}");
+        super::ui::declare_library(&mut again);
+        assert_eq!(again.libraries.len(), 1);
     }
 }
