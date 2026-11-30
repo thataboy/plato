@@ -261,16 +261,18 @@ impl From<Manifest> for Reply {
     fn from(m: Manifest) -> Self {
         Reply {
             libraries: m.libraries.into_iter().map(Into::into).collect(),
-            groups: m
-                .groups
-                .into_iter()
-                .map(|g| domain::GroupDef {
-                    id: g.id,
-                    name: g.name,
-                })
-                .collect(),
+            groups: m.groups.into_iter().map(Into::into).collect(),
             documents: m.documents.into_iter().map(Into::into).collect(),
             tokens: m.tokens,
+        }
+    }
+}
+
+impl From<GroupDef> for domain::GroupDef {
+    fn from(g: GroupDef) -> Self {
+        domain::GroupDef {
+            id: g.id,
+            name: g.name,
         }
     }
 }

@@ -19,7 +19,7 @@ pub(crate) mod test_support {
 
     pub(crate) const MANIFEST: &str = include_str!("../../tests/fixtures/reader_hub/manifest.json");
 
-    /// The manifest fixture: documents d1 (v1) and d2 (v2), one library.
+    /// The manifest fixture: documents d1 (v1) and d2 (v2), two libraries (the second in group "g").
     pub(crate) fn manifest() -> Reply {
         parse_reply(MANIFEST.as_bytes()).unwrap()
     }

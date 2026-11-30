@@ -288,10 +288,8 @@ mod tests {
     #[test]
     fn virtual_dirs_nest_grouped_collections() {
         let m = with_libraries(&[("g", "Auteurs")], &[("readeck", "Readeck", ""), ("g:A", "A", "g"), ("g:B", "B", "g")]);
-        let vd = virtual_dirs(&m);
-        let got: Vec<_> = vd.order.iter().map(|(p, _)| p.clone()).collect();
-        assert_eq!(got, paths(&["Readeck", "Auteurs/A", "Auteurs/B"]));
-        assert_eq!(vd.order[1].1, paths(&["d1-v1.epub"]));
+        assert_eq!(dir_paths(&m), paths(&["Readeck", "Auteurs/A", "Auteurs/B"]));
+        assert_eq!(virtual_dirs(&m).order[1].1, paths(&["d1-v1.epub"]));
     }
 
     #[test]
