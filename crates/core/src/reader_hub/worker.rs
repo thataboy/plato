@@ -6,7 +6,7 @@ use super::adapters::wire::HttpHub;
 use super::domain::adopt::{adopt, downloads};
 use super::domain::file_name;
 use super::domain::ports::{Hub, HubError, StateStore};
-use super::domain::queue::record_local;
+use super::domain::queue::{ack_saves, record_local, record_save};
 use super::domain::types::{
     Batch, ClientState, LocalDoc, LocalStatus, NativeDoc, NativePlan, Position, Reply,
     SyncOutcome, SyncResult,
@@ -37,6 +37,8 @@ pub enum Command {
     NetUp,
     /// Plato's current view of the reader-hub documents.
     Snapshot(Vec<NativeDoc>),
+    /// Save this link to Readeck at the next sync.
+    Save(String),
 }
 
 /// The ID of the document open on screen, if any: set by the UI thread as it opens and
@@ -63,6 +65,8 @@ pub enum StatusLine {
     Offline(usize),
     Unreachable,
     Unauthorized,
+    /// The sync went through but the server refused saving links to Readeck: why.
+    SaveRefused(String),
 }
 
 impl fmt::Display for StatusLine {
@@ -74,6 +78,7 @@ impl fmt::Display for StatusLine {
             StatusLine::Offline(n) => write!(f, "Hors ligne, {n} en attente"),
             StatusLine::Unreachable => write!(f, "Serveur injoignable"),
             StatusLine::Unauthorized => write!(f, "Jeton refusé"),
+            StatusLine::SaveRefused(e) => write!(f, "Ajout à Readeck refusé : {e}"),
         }
     }
 }
@@ -168,6 +173,10 @@ impl<H: Hub, S: StateStore, F: Fn(Notice)> Worker<H, S, F> {
                 record_local(&mut self.state, &docs);
                 self.save();
             }
+            Command::Save(url) => {
+                record_save(&mut self.state, &url);
+                self.save();
+            }
         }
         None
     }
@@ -180,7 +189,7 @@ impl<H: Hub, S: StateStore, F: Fn(Notice)> Worker<H, S, F> {
             if !self.wait_for_wifi() {
                 self.finish(
                     SyncResult::Offline,
-                    StatusLine::Offline(self.state.queue.len()),
+                    StatusLine::Offline(self.state.queue.len() + self.state.saves.len()),
                 );
                 (self.notify)(Notice::WantWifi(false));
                 return;
@@ -214,8 +223,9 @@ impl<H: Hub, S: StateStore, F: Fn(Notice)> Worker<H, S, F> {
         let batch = Batch {
             updates: self.state.queue.clone(),
             held: held.clone(),
+            saves: self.state.saves.clone(),
         };
-        let reply = match self.hub.sync(&batch) {
+        let mut reply = match self.hub.sync(&batch) {
             Ok(r) => r,
             Err(HubError::Unauthorized) => {
                 return self.finish(SyncResult::Unauthorized, StatusLine::Unauthorized);
@@ -225,6 +235,7 @@ impl<H: Hub, S: StateStore, F: Fn(Notice)> Worker<H, S, F> {
             }
         };
         let sent: Vec<String> = batch.updates.into_iter().map(|u| u.id).collect();
+        let refused = ack_saves(&mut self.state, &std::mem::take(&mut reply.saves));
         // A failed download is fetched next time; until then its document is not adopted.
         self.download_all(&downloads(&reply, &held, self.open().as_deref()));
         let held = self.held(&reply);
@@ -246,8 +257,12 @@ impl<H: Hub, S: StateStore, F: Fn(Notice)> Worker<H, S, F> {
                 .collect(),
         };
         (self.notify)(Notice::Applied(plan, manifest));
-        let at = chrono::Local::now().format("%-H h %M").to_string();
-        self.finish(SyncResult::Ok, StatusLine::SyncedAt(at));
+        let status = if refused.is_empty() {
+            StatusLine::SyncedAt(chrono::Local::now().format("%-H h %M").to_string())
+        } else {
+            StatusLine::SaveRefused(refused.join(" ; "))
+        };
+        self.finish(SyncResult::Ok, status);
     }
 
     /// Downloads `todo`, showing the progress at start, at the end, and at most every
@@ -381,8 +396,8 @@ mod tests {
     use super::*;
     use crate::reader_hub::domain::fixtures::*;
     use crate::reader_hub::domain::ports::HubError;
-    use crate::reader_hub::domain::queue::record_local;
-    use crate::reader_hub::domain::types::{Batch, ClientState, Kind, LocalStatus};
+    use crate::reader_hub::domain::queue::{record_local, record_save};
+    use crate::reader_hub::domain::types::{Batch, ClientState, Kind, LocalStatus, SaveResult};
     use std::collections::{BTreeSet, VecDeque};
     use std::fs;
     use std::io;
@@ -638,6 +653,10 @@ mod tests {
             "Hors ligne, 3 en attente"
         );
         assert_eq!(StatusLine::Unreachable.to_string(), "Serveur injoignable");
+        assert_eq!(
+            StatusLine::SaveRefused("Lien non pris en charge".into()).to_string(),
+            "Ajout à Readeck refusé : Lien non pris en charge"
+        );
         assert_eq!(StatusLine::Unauthorized.to_string(), "Jeton refusé");
         assert_eq!(
             StatusLine::Downloading { done: 3, total: 12 }.to_string(),
@@ -681,6 +700,69 @@ mod tests {
             vec![StatusLine::Syncing, downloading(0, 2), downloading(2, 2), synced()]
         );
         assert!(!notices.iter().any(|n| matches!(n, Notice::WantWifi(_))));
+    }
+
+    #[test]
+    fn saves_are_sent_until_answered() {
+        let mut s = ClientState::default();
+        record_save(&mut s, "https://a.example/");
+        let first = s.saves[0].clone();
+        let hub = FakeHub::default();
+        let answered = |saves| Ok(Reply { saves, ..fixture() });
+        // Not answered (an older server, or a transient Readeck error), then the first is
+        // refused; the fixture's reply answers none.
+        hub.replies.lock().unwrap().push_back(answered(vec![]));
+        hub.replies
+            .lock()
+            .unwrap()
+            .push_back(answered(vec![SaveResult {
+                id: first.id.clone(),
+                error: Some("Lien non pris en charge".into()),
+            }]));
+        let r = rig("saves", s, WIFI_WAIT, hub);
+        r.send(Command::Save("https://b.example/".into()));
+        // One pass at a time: syncs sent together coalesce.
+        let mut ends = vec![];
+        for _ in 0..3 {
+            r.send(ONLINE);
+            loop {
+                if let Notice::Status(s @ (StatusLine::SyncedAt(_) | StatusLine::SaveRefused(_))) =
+                    r.notices.recv().unwrap()
+                {
+                    ends.push(s);
+                    break;
+                }
+            }
+        }
+        let (_, state, hub, _dir) = r.finish();
+
+        let sent = hub.sent.lock().unwrap().clone();
+        let urls = |b: &Batch| b.saves.iter().map(|q| q.url.clone()).collect::<Vec<_>>();
+        assert_eq!(urls(&sent[0]), ["https://a.example/", "https://b.example/"]);
+        assert_eq!(sent[1].saves, sent[0].saves);
+        assert_eq!(sent[2].saves, sent[0].saves[1..]);
+        assert_eq!(state.saves, sent[2].saves);
+        assert!(
+            state.manifest.unwrap().saves.is_empty(),
+            "not kept in the stored manifest"
+        );
+        // A refusal is shown once, in place of the sync time.
+        assert!(matches!(ends[0], StatusLine::SyncedAt(_)));
+        assert_eq!(
+            ends[1],
+            StatusLine::SaveRefused("Lien non pris en charge".into())
+        );
+        assert!(matches!(ends[2], StatusLine::SyncedAt(_)));
+    }
+
+    #[test]
+    fn offline_count_includes_saves() {
+        let mut s = queued();
+        record_save(&mut s, "https://a.example/");
+        let r = rig("offline-saves", s, Duration::ZERO, FakeHub::default());
+        r.send(OFFLINE);
+        let (notices, ..) = r.finish();
+        assert!(statuses(&notices).contains(&StatusLine::Offline(2)));
     }
 
     #[test]

@@ -11,6 +11,23 @@ use std::path::Path;
 pub struct SyncRequest {
     pub updates: Vec<Update>,
     pub held: BTreeMap<String, String>,
+    /// Left out when empty: the request stays as an older server knows it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub saves: Vec<Save>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Save {
+    pub id: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SaveResult {
+    pub id: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -54,6 +71,9 @@ pub struct Manifest {
     pub groups: Vec<GroupDef>,
     pub documents: Vec<Document>,
     pub tokens: BTreeMap<String, i64>,
+    /// Absent from an older server's reply.
+    #[serde(default)]
+    pub saves: Vec<SaveResult>,
     pub count: usize,
     pub complete: bool,
 }
@@ -195,6 +215,14 @@ impl From<&Batch> for SyncRequest {
         SyncRequest {
             updates: b.updates.iter().map(Update::from).collect(),
             held: b.held.clone(),
+            saves: b
+                .saves
+                .iter()
+                .map(|s| Save {
+                    id: s.id.clone(),
+                    url: s.url.clone(),
+                })
+                .collect(),
         }
     }
 }
@@ -264,6 +292,14 @@ impl From<Manifest> for Reply {
             groups: m.groups.into_iter().map(Into::into).collect(),
             documents: m.documents.into_iter().map(Into::into).collect(),
             tokens: m.tokens,
+            saves: m
+                .saves
+                .into_iter()
+                .map(|s| domain::SaveResult {
+                    id: s.id,
+                    error: (!s.ok).then(|| s.error.unwrap_or_default()),
+                })
+                .collect(),
         }
     }
 }
@@ -356,6 +392,50 @@ mod tests {
             .documents
             .iter()
             .all(|d| d.series.is_empty() && d.series_index == 0.0));
+    }
+
+    #[test]
+    fn save_results_parse() {
+        // Absent (an older server): nothing handled.
+        assert!(parse_reply(FIXTURE.as_bytes()).unwrap().saves.is_empty());
+        let mut v: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
+        v["saves"] = serde_json::json!([
+            {"id": "a", "ok": true},
+            {"id": "b", "ok": false, "error": "Readeck n'est pas configuré"},
+            {"id": "c", "ok": false},
+        ]);
+        let r = parse_reply(&serde_json::to_vec(&v).unwrap()).unwrap();
+        let result = |id: &str, error: Option<&str>| domain::SaveResult {
+            id: id.into(),
+            error: error.map(Into::into),
+        };
+        assert_eq!(
+            r.saves,
+            [
+                result("a", None),
+                result("b", Some("Readeck n'est pas configuré")),
+                result("c", Some("")),
+            ]
+        );
+    }
+
+    #[test]
+    fn saves_are_sent_only_when_queued() {
+        let mut b = batch();
+        assert!(!serde_json::to_value(SyncRequest::from(&b))
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .contains_key("saves"));
+        b.saves = vec![domain::SaveRequest {
+            id: "s".into(),
+            url: "https://a.example/".into(),
+        }];
+        let v = serde_json::to_value(SyncRequest::from(&b)).unwrap();
+        assert_eq!(
+            v["saves"],
+            serde_json::json!([{"id": "s", "url": "https://a.example/"}])
+        );
     }
 
     #[test]
@@ -464,6 +544,7 @@ mod tests {
                 ),
             ],
             held: held(),
+            saves: vec![],
         };
         let v = serde_json::to_value(SyncRequest::from(&batch)).unwrap();
         assert_eq!(
@@ -526,6 +607,7 @@ mod tests {
         Batch {
             updates: vec![],
             held: held(),
+            saves: vec![],
         }
     }
 

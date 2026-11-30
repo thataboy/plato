@@ -1,8 +1,25 @@
 //! Turning local reading-state changes into queued updates.
 
 use super::types::{
-    ClientState, DocState, Kind, LocalDoc, LocalSnapshot, LocalStatus, Position, Update,
+    ClientState, DocState, Kind, LocalDoc, LocalSnapshot, LocalStatus, Position, SaveRequest,
+    SaveResult, Update,
 };
+
+/// Queues `url` to be saved to Readeck by the next sync.
+pub fn record_save(state: &mut ClientState, url: &str) {
+    state.saves.push(SaveRequest {
+        id: new_id(),
+        url: url.to_string(),
+    });
+}
+
+/// Drops the saves the server answered; returns why the refused ones were.
+pub fn ack_saves(state: &mut ClientState, results: &[SaveResult]) -> Vec<String> {
+    state
+        .saves
+        .retain(|q| !results.iter().any(|r| r.id == q.id));
+    results.iter().filter_map(|r| r.error.clone()).collect()
+}
 
 /// Queues the updates that bring the server to Plato's view of `docs`.
 pub fn record_local(state: &mut ClientState, docs: &[LocalDoc]) {
@@ -166,6 +183,45 @@ mod tests {
         assert_eq!(u.position, Some(pos(0.5)));
         assert_eq!((u.base_rev, u.prev_write_id.as_str()), (3, "w0"));
         assert_eq!(s.docs["d"].last_write_id, u.id);
+    }
+
+    #[test]
+    fn saves_queue_until_answered() {
+        let mut s = ClientState::default();
+        record_save(&mut s, "https://a.example/1");
+        record_save(&mut s, "https://a.example/2");
+        record_save(&mut s, "https://a.example/3");
+        let urls: Vec<_> = s.saves.iter().map(|q| q.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            [
+                "https://a.example/1",
+                "https://a.example/2",
+                "https://a.example/3"
+            ]
+        );
+        assert_ne!(s.saves[0].id, s.saves[1].id);
+        assert!(uuid::Uuid::parse_str(&s.saves[0].id).is_ok());
+
+        let (one, two, three) = (s.saves[0].clone(), s.saves[1].clone(), s.saves[2].clone());
+        let refused = ack_saves(
+            &mut s,
+            &[
+                SaveResult {
+                    id: one.id,
+                    error: None,
+                },
+                SaveResult {
+                    id: two.id,
+                    error: Some("Lien non pris en charge".into()),
+                },
+            ],
+        );
+        assert_eq!(refused, ["Lien non pris en charge"]);
+        // Absent from the reply: not handled yet, sent again next time.
+        assert_eq!(s.saves, [three]);
+        assert!(ack_saves(&mut s, &[]).is_empty());
+        assert_eq!(s.saves.len(), 1);
     }
 
     #[test]
