@@ -1,6 +1,16 @@
 # reader-kobo
 
-Kobo client for [reader-hub](https://github.com/Crocmagnon/reader-hub), the reading sync server: it fetches articles (Readeck) and syncs reading state. It is a fork of [Plato](https://github.com/baskerville/plato) by Bastien Dejean, through [thataboy's fork](https://github.com/thataboy/plato). License: AGPL-3.0.
+Kobo client for [reader-hub](https://github.com/Crocmagnon/reader-hub), a self-hosted sync server for e-readers. reader-hub gathers what you read from several sources — articles from [Readeck](https://codeberg.org/readeck/readeck), feed entries from [Miniflux](https://miniflux.app), books from [BookOrbit](https://github.com/bookorbit/bookorbit) — and serves them to your devices as collections defined on the server. reader-kobo downloads them, shows each collection (or group of collections) as a folder, and sends your reading back: progress, finished, unread. It is a fork of [Plato](https://github.com/baskerville/plato) by Bastien Dejean, through [thataboy's fork](https://github.com/thataboy/plato), and stays close to it so upstream changes can be merged in. License: AGPL-3.0.
+
+What reader-kobo adds to thataboy's Plato:
+
+- A « Reader hub » library: collections as folders, groups of collections as folders with a second row of sub-folders (sorted ignoring case and accents), books carrying their series and number.
+- Two-way sync from the status line menu (« Synchroniser »): downloads with progress (« Téléchargement N/M »), reading positions and statuses pushed to the sources, offline queue.
+- Fixed-length progress bars in the library, the list kept on its page after a sync, a French AZERTY keyboard layout.
+- A fix for a layout panic on zero-width blocks (proposed upstream).
+- Development tools: an emulator driven through a control socket (`tools/emu`), end-to-end scenarios against a real local stack (`tools/e2e/run.py`, stack in reader-hub's `dev/stack`), and the Kobo build (`tools/kobo-build.sh`).
+
+All reader-hub code lives in `crates/core/src/reader_hub/` (domain and adapters); the rest of Plato is touched only through small hooks, listed by `git diff upstream/master -- crates/ ':!crates/core/src/reader_hub'`.
 
 ### Installation (reader-kobo)
 
@@ -29,6 +39,8 @@ Kobo client for [reader-hub](https://github.com/Crocmagnon/reader-hub), the read
 ![Logo](artworks/plato-logo.svg)
 
 *Plato* is a document reader for *Kobo*'s e-readers, created by [Bastien Dejean](https://github.com/baskerville)
+
+*The rest of this README is thataboy's, about his fork:*
 
 This fork by me contains changes and additional features you may find useful, including:
 
