@@ -1,27 +1,24 @@
 //! Turning local reading-state changes into queued updates.
 
 use super::types::{
-    ClientState, DocState, Kind, LocalDoc, LocalSnapshot, LocalStatus, Position, SaveRequest,
-    SaveResult, Update,
+    ClientState, DocState, Kind, LocalDoc, LocalSnapshot, LocalStatus, Position, SaveResult,
+    Update,
 };
 
 /// Queues `url` to be saved to Readeck by the next sync.
 /// A link already waiting is not queued twice (a second tap would create a duplicate bookmark).
 pub fn record_save(state: &mut ClientState, url: &str) {
-    if state.saves.iter().any(|q| q.url == url) {
-        return;
-    }
-    state.saves.push(SaveRequest {
-        id: new_id(),
-        url: url.to_string(),
-    });
+    state
+        .pending_links
+        .entry(url.to_string())
+        .or_insert_with(new_id);
 }
 
 /// Drops the saves the server answered; returns why the refused ones were.
 pub fn ack_saves(state: &mut ClientState, results: &[SaveResult]) -> Vec<String> {
     state
-        .saves
-        .retain(|q| !results.iter().any(|r| r.id == q.id));
+        .pending_links
+        .retain(|_, id| !results.iter().any(|r| r.id == *id));
     results.iter().filter_map(|r| r.error.clone()).collect()
 }
 
@@ -104,6 +101,7 @@ pub(super) fn update(d: &DocState, id: &str, kind: Kind, position: Option<Positi
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use super::super::fixtures::*;
     use super::*;
 
@@ -195,7 +193,7 @@ mod tests {
         record_save(&mut s, "https://a.example/1");
         record_save(&mut s, "https://a.example/1");
         record_save(&mut s, "https://a.example/2");
-        assert_eq!(s.saves.len(), 2);
+        assert_eq!(s.pending_links.len(), 2);
     }
 
     #[test]
@@ -204,7 +202,7 @@ mod tests {
         record_save(&mut s, "https://a.example/1");
         record_save(&mut s, "https://a.example/2");
         record_save(&mut s, "https://a.example/3");
-        let urls: Vec<_> = s.saves.iter().map(|q| q.url.as_str()).collect();
+        let urls: Vec<_> = s.pending_links.keys().map(String::as_str).collect();
         assert_eq!(
             urls,
             [
@@ -213,28 +211,35 @@ mod tests {
                 "https://a.example/3"
             ]
         );
-        assert_ne!(s.saves[0].id, s.saves[1].id);
-        assert!(uuid::Uuid::parse_str(&s.saves[0].id).is_ok());
-
-        let (one, two, three) = (s.saves[0].clone(), s.saves[1].clone(), s.saves[2].clone());
+        let id = |u: &str| s.pending_links[u].clone();
+        let (one, two, three) = (
+            id("https://a.example/1"),
+            id("https://a.example/2"),
+            id("https://a.example/3"),
+        );
+        assert_ne!(one, two);
+        assert!(uuid::Uuid::parse_str(&one).is_ok());
         let refused = ack_saves(
             &mut s,
             &[
                 SaveResult {
-                    id: one.id,
+                    id: one,
                     error: None,
                 },
                 SaveResult {
-                    id: two.id,
+                    id: two,
                     error: Some("Lien non pris en charge".into()),
                 },
             ],
         );
         assert_eq!(refused, ["Lien non pris en charge"]);
         // Absent from the reply: not handled yet, sent again next time.
-        assert_eq!(s.saves, [three]);
+        assert_eq!(
+            s.pending_links,
+            BTreeMap::from([("https://a.example/3".to_string(), three)])
+        );
         assert!(ack_saves(&mut s, &[]).is_empty());
-        assert_eq!(s.saves.len(), 1);
+        assert_eq!(s.pending_links.len(), 1);
     }
 
     #[test]
