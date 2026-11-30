@@ -8,7 +8,7 @@ use super::domain::file_name;
 use super::domain::ports::{Hub, HubError, StateStore};
 use super::domain::queue::{ack_saves, record_local, record_save};
 use super::domain::types::{
-    Batch, ClientState, LocalDoc, LocalStatus, NativeDoc, NativePlan, Position, Reply,
+    Batch, ClientState, LocalDoc, LocalStatus, NativeDoc, NativePlan, Position, Reply, SaveRequest,
     SyncOutcome, SyncResult,
 };
 use crate::document::epub::EpubDocument;
@@ -189,7 +189,7 @@ impl<H: Hub, S: StateStore, F: Fn(Notice)> Worker<H, S, F> {
             if !self.wait_for_wifi() {
                 self.finish(
                     SyncResult::Offline,
-                    StatusLine::Offline(self.state.queue.len() + self.state.saves.len()),
+                    StatusLine::Offline(self.state.queue.len() + self.state.pending_links.len()),
                 );
                 (self.notify)(Notice::WantWifi(false));
                 return;
@@ -223,7 +223,12 @@ impl<H: Hub, S: StateStore, F: Fn(Notice)> Worker<H, S, F> {
         let batch = Batch {
             updates: self.state.queue.clone(),
             held: held.clone(),
-            saves: self.state.saves.clone(),
+            saves: self
+                .state
+                .pending_links
+                .iter()
+                .map(|(url, id)| SaveRequest { id: id.clone(), url: url.clone() })
+                .collect(),
         };
         let mut reply = match self.hub.sync(&batch) {
             Ok(r) => r,
@@ -706,7 +711,7 @@ mod tests {
     fn saves_are_sent_until_answered() {
         let mut s = ClientState::default();
         record_save(&mut s, "https://a.example/");
-        let first = s.saves[0].clone();
+        let first = s.pending_links["https://a.example/"].clone();
         let hub = FakeHub::default();
         let answered = |saves| Ok(Reply { saves, ..fixture() });
         // Not answered (an older server, or a transient Readeck error), then the first is
@@ -716,7 +721,7 @@ mod tests {
             .lock()
             .unwrap()
             .push_back(answered(vec![SaveResult {
-                id: first.id.clone(),
+                id: first.clone(),
                 error: Some("Lien non pris en charge".into()),
             }]));
         let r = rig("saves", s, WIFI_WAIT, hub);
@@ -741,7 +746,10 @@ mod tests {
         assert_eq!(urls(&sent[0]), ["https://a.example/", "https://b.example/"]);
         assert_eq!(sent[1].saves, sent[0].saves);
         assert_eq!(sent[2].saves, sent[0].saves[1..]);
-        assert_eq!(state.saves, sent[2].saves);
+        assert_eq!(
+            state.pending_links,
+            BTreeMap::from([("https://b.example/".to_string(), sent[2].saves[0].id.clone())])
+        );
         assert!(
             state.manifest.unwrap().saves.is_empty(),
             "not kept in the stored manifest"

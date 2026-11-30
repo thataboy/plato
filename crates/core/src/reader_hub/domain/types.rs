@@ -130,8 +130,11 @@ pub struct ServerState {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ClientState {
     pub queue: Vec<Update>,
+    /// Links to save to Readeck, not yet answered: URL → request ID. The URL is the key so
+    /// that a link waiting is never queued twice. (Was `saves`; links queued under that old
+    /// key are dropped.)
     #[serde(default)]
-    pub saves: Vec<SaveRequest>,
+    pub pending_links: BTreeMap<String, String>,
     pub docs: BTreeMap<String, DocState>,
     pub tokens: BTreeMap<String, i64>,
     pub manifest: Option<Reply>,
@@ -216,14 +219,23 @@ mod tests {
     use crate::reader_hub::test_support::{manifest, without_group_keys};
 
     #[test]
+    fn state_file_with_old_saves_key_loads_empty() {
+        let v = serde_json::json!({
+            "queue": [], "saves": [{"id": "i", "url": "https://a.example/"}],
+            "docs": {}, "tokens": {}, "manifest": null, "last_sync": null
+        });
+        let s: ClientState = serde_json::from_value(v).unwrap();
+        assert!(s.pending_links.is_empty());
+    }
+
+    #[test]
     fn old_state_file_loads() {
         let state = ClientState { manifest: Some(manifest()), ..ClientState::default() };
         let mut v = serde_json::to_value(&state).unwrap();
         without_group_keys(&mut v["manifest"]);
-        v.as_object_mut().unwrap().remove("saves");
         v["manifest"].as_object_mut().unwrap().remove("saves");
         let old: ClientState = serde_json::from_value(v).unwrap();
-        assert!(old.saves.is_empty());
+        assert!(old.pending_links.is_empty());
         let m = old.manifest.unwrap();
         assert!(m.saves.is_empty());
         assert!(m.groups.is_empty());

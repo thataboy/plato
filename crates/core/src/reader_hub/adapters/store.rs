@@ -54,7 +54,7 @@ impl StateStore for JsonFileStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reader_hub::domain::types::{SaveRequest, SyncOutcome, SyncResult};
+    use crate::reader_hub::domain::types::{SyncOutcome, SyncResult};
     use crate::reader_hub::test_support::TempDir;
 
     #[test]
@@ -66,10 +66,7 @@ mod tests {
 
         let mut s = ClientState::default();
         s.tokens.insert("t".into(), 1);
-        s.saves.push(SaveRequest {
-            id: "s".into(),
-            url: "https://a.example/".into(),
-        });
+        s.pending_links.insert("https://a.example/".into(), "s".into());
         s.last_sync = Some(SyncOutcome {
             at: "2026-11-29T10:00:00+01:00".into(),
             result: SyncResult::Offline,
