@@ -44,6 +44,8 @@ pub struct Position {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Reply {
     pub libraries: Vec<LibraryDef>,
+    #[serde(default)]
+    pub groups: Vec<GroupDef>,
     pub documents: Vec<ServerDoc>,
     pub tokens: BTreeMap<String, i64>,
 }
@@ -62,6 +64,15 @@ pub struct LibraryDef {
     pub labels: Vec<String>,
     pub status: String,
     pub sort: Vec<SortKey>,
+    /// The ID of its group in `groups`, or empty.
+    #[serde(default)]
+    pub group: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GroupDef {
+    pub id: String,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -78,6 +89,11 @@ pub struct ServerDoc {
     pub added_at: String,
     pub file: String,
     pub file_size: u64,
+    #[serde(default)]
+    pub series: String,
+    /// 0: none.
+    #[serde(default)]
+    pub series_index: f64,
     pub state: ServerState,
     pub ranks: BTreeMap<String, usize>,
 }
@@ -171,4 +187,22 @@ pub struct NativePlan {
 pub struct Plan {
     pub apply_status: Vec<(String, LocalStatus)>,
     pub apply_position: Vec<(String, Position)>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reader_hub::test_support::{manifest, without_group_keys};
+
+    #[test]
+    fn old_state_file_loads() {
+        let state = ClientState { manifest: Some(manifest()), ..ClientState::default() };
+        let mut v = serde_json::to_value(&state).unwrap();
+        without_group_keys(&mut v["manifest"]);
+        let old: ClientState = serde_json::from_value(v).unwrap();
+        let m = old.manifest.unwrap();
+        assert!(m.groups.is_empty());
+        assert_eq!(m.libraries.len(), 2);
+        assert!(m.documents.iter().all(|d| d.series.is_empty() && d.series_index == 0.0));
+    }
 }

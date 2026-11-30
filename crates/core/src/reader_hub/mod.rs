@@ -19,9 +19,23 @@ pub(crate) mod test_support {
 
     pub(crate) const MANIFEST: &str = include_str!("../../tests/fixtures/reader_hub/manifest.json");
 
-    /// The manifest fixture: documents d1 (v1) and d2 (v2), one library.
+    /// The manifest fixture: documents d1 (v1) and d2 (v2), two libraries (the second in group "g").
     pub(crate) fn manifest() -> Reply {
         parse_reply(MANIFEST.as_bytes()).unwrap()
+    }
+
+    /// Removes the keys added with collection groups from a manifest (or `Reply`) JSON, as an
+    /// older server, or the state file of an older client, has it.
+    pub(crate) fn without_group_keys(v: &mut serde_json::Value) {
+        v.as_object_mut().unwrap().remove("groups");
+        for l in v["libraries"].as_array_mut().unwrap() {
+            l.as_object_mut().unwrap().remove("group");
+        }
+        for d in v["documents"].as_array_mut().unwrap() {
+            let d = d.as_object_mut().unwrap();
+            d.remove("series");
+            d.remove("series_index");
+        }
     }
 
     /// An empty directory, removed when dropped.

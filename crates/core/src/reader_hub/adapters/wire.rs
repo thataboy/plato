@@ -50,6 +50,8 @@ pub struct Position {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Manifest {
     pub libraries: Vec<LibraryDef>,
+    #[serde(default)]
+    pub groups: Vec<GroupDef>,
     pub documents: Vec<Document>,
     pub tokens: BTreeMap<String, i64>,
     pub count: usize,
@@ -70,6 +72,15 @@ pub struct LibraryDef {
     pub labels: Vec<String>,
     pub status: String,
     pub sort: Vec<SortKey>,
+    /// The ID of its group in `groups`, or empty.
+    #[serde(default)]
+    pub group: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GroupDef {
+    pub id: String,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -86,6 +97,11 @@ pub struct Document {
     pub added_at: String,
     pub file: String,
     pub file_size: u64,
+    #[serde(default)]
+    pub series: String,
+    /// 0: none.
+    #[serde(default)]
+    pub series_index: f64,
     pub state: State,
     pub ranks: BTreeMap<String, usize>,
 }
@@ -245,8 +261,18 @@ impl From<Manifest> for Reply {
     fn from(m: Manifest) -> Self {
         Reply {
             libraries: m.libraries.into_iter().map(Into::into).collect(),
+            groups: m.groups.into_iter().map(Into::into).collect(),
             documents: m.documents.into_iter().map(Into::into).collect(),
             tokens: m.tokens,
+        }
+    }
+}
+
+impl From<GroupDef> for domain::GroupDef {
+    fn from(g: GroupDef) -> Self {
+        domain::GroupDef {
+            id: g.id,
+            name: g.name,
         }
     }
 }
@@ -267,6 +293,7 @@ impl From<LibraryDef> for domain::LibraryDef {
                     desc: k.desc,
                 })
                 .collect(),
+            group: l.group,
         }
     }
 }
@@ -285,6 +312,8 @@ impl From<Document> for domain::ServerDoc {
             added_at: d.added_at,
             file: d.file,
             file_size: d.file_size,
+            series: d.series,
+            series_index: d.series_index,
             state: domain::ServerState {
                 cycle: d.state.cycle,
                 status: d.state.status,
@@ -301,7 +330,9 @@ impl From<Document> for domain::ServerDoc {
 mod tests {
     use super::*;
     use crate::reader_hub::domain::fixtures::*;
-    use crate::reader_hub::test_support::{manifest, TempDir, MANIFEST as FIXTURE};
+    use crate::reader_hub::test_support::{
+        manifest, without_group_keys, TempDir, MANIFEST as FIXTURE,
+    };
 
     #[test]
     fn manifest_fixture_round_trips() {
@@ -312,6 +343,19 @@ mod tests {
         let m: Manifest = serde_json::from_str(FIXTURE).unwrap();
         let again: Manifest = serde_json::from_slice(&serde_json::to_vec(&m).unwrap()).unwrap();
         assert_eq!(again, m);
+    }
+
+    #[test]
+    fn old_manifest_without_new_fields_parses() {
+        let mut v: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
+        without_group_keys(&mut v);
+        let r = parse_reply(&serde_json::to_vec(&v).unwrap()).unwrap();
+        assert!(r.groups.is_empty());
+        assert!(r.libraries.iter().all(|l| l.group.is_empty()));
+        assert!(r
+            .documents
+            .iter()
+            .all(|d| d.series.is_empty() && d.series_index == 0.0));
     }
 
     #[test]
@@ -356,8 +400,20 @@ mod tests {
         let m: Manifest = serde_json::from_str(FIXTURE).unwrap();
         let r = parse_reply(FIXTURE.as_bytes()).unwrap();
         assert_eq!(r.tokens, m.tokens);
-        assert_eq!(r.libraries.len(), 1);
+        assert_eq!(r.libraries.len(), 2);
         assert_eq!(r.libraries[0].sort[0].field, "added_at");
+        assert_eq!(
+            r.groups,
+            [domain::GroupDef {
+                id: "g".into(),
+                name: "Auteurs".into()
+            }]
+        );
+        assert_eq!((&*r.libraries[0].group, &*r.libraries[1].group), ("", "g"));
+        assert_eq!(
+            (&*r.documents[0].series, r.documents[0].series_index),
+            ("Arsène Lupin", 2.5)
+        );
         assert_eq!(r.documents.len(), m.documents.len());
         for (d, w) in r.documents.iter().zip(&m.documents) {
             assert_eq!((&d.id, &d.file, &d.ranks), (&w.id, &w.file, &w.ranks));

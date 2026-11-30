@@ -54,6 +54,8 @@ pub(crate) mod fixtures {
             added_at: "2026-11-01T10:00:00Z".into(),
             file: "v1".into(),
             file_size: 1,
+            series: String::new(),
+            series_index: 0.0,
             state,
             ranks: BTreeMap::new(),
         }
@@ -62,6 +64,7 @@ pub(crate) mod fixtures {
     pub(crate) fn manifest(docs: Vec<ServerDoc>) -> Reply {
         Reply {
             libraries: vec![],
+            groups: vec![],
             documents: docs,
             tokens: BTreeMap::new(),
         }
