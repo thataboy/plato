@@ -95,6 +95,16 @@ pub fn sync(context: &Context) {
     s.tx.send(Command::Sync { online }).ok();
 }
 
+/// « Ajouter à Readeck »: the worker queues the link, sent with the next sync (started now if
+/// online and the reader-hub library is selected).
+pub fn save_link(context: &Context, url: &str) {
+    let Some(s) = &context.reader_hub else { return };
+    s.tx.send(Command::Save(url.to_string())).ok();
+    if s.always_online || context.online {
+        sync(context);
+    }
+}
+
 fn snapshot(s: &Session, library: &Library) {
     if let Some(m) = &s.manifest {
         s.tx.send(Command::Snapshot(plato::local_docs(library, m))).ok();
