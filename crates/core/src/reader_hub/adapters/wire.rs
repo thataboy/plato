@@ -356,7 +356,7 @@ mod tests {
         let m: Manifest = serde_json::from_str(FIXTURE).unwrap();
         let r = parse_reply(FIXTURE.as_bytes()).unwrap();
         assert_eq!(r.tokens, m.tokens);
-        assert_eq!(r.libraries.len(), 1);
+        assert_eq!(r.libraries.len(), 2);
         assert_eq!(r.libraries[0].sort[0].field, "added_at");
         assert_eq!(r.documents.len(), m.documents.len());
         for (d, w) in r.documents.iter().zip(&m.documents) {
