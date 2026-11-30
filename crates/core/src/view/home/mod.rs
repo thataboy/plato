@@ -1576,13 +1576,19 @@ impl View for Home {
             },
             Event::ReaderHub(ref notice) => {
                 if reader_hub::on_notice(context, notice) {
-                    // The manifest may change the libraries: list the directory again.
+                    // The manifest may change the libraries: list the directory again,
+                    // staying on the page the reader was looking at.
                     let dir = mem::take(&mut self.current_directory);
+                    let page = self.current_page;
                     if let Some(index) = locate::<NavigationBar>(self) {
                         self.children[index].downcast_mut::<NavigationBar>().unwrap().clear();
                     }
                     self.sort(false, hub, rq, context);
                     self.select_directory(&dir, hub, rq, context);
+                    if page > 0 {
+                        self.current_page = page;
+                        self.refresh_visibles(true, false, hub, rq, context);
+                    }
                 } else {
                     self.update_bottom_bar(rq, context);
                 }
