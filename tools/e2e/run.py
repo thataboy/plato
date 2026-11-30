@@ -64,6 +64,9 @@ def wait(check, what, timeout=20):
 
 
 def row_y(title):
+    """The first row titled `title`. Miniflux serves Keeper and Clockmaker too, under the same
+    titles: home lists libraries in the stack's order (`readeck` first) and in rank order, so the
+    first one is Readeck's."""
     titles = state()["titles"]
     assert title in titles, f"{title!r} not listed: {titles}"
     return ROW_Y + ROW_H * titles.index(title)
@@ -136,8 +139,9 @@ def first_sync():
     wait(synced_status, "the first sync")
     s = state()
     shot("home")
-    assert s["dirs"] == ["Readeck"], s
-    assert sorted(s["titles"]) == unarchived_titles(), s
+    # The stack's other libraries (Flux, Livres) are listed too.
+    assert "Readeck" in s["dirs"], s
+    assert all(t in s["titles"] for t in unarchived_titles()), s
 
 
 def read_a_bit(title, pages):
@@ -158,6 +162,7 @@ def read_then_close():
 
 def finish_archives():
     bid = bookmark(ORCHARD)["id"]
+    count = state()["titles"].count(ORCHARD)
     open_book(ORCHARD)
     for _ in range(10):
         if state()["view"] != "reader":
@@ -167,7 +172,7 @@ def finish_archives():
     shot("finished")
     wait(lambda: readeck().get(bid)["is_archived"], "Readeck to archive it")
     sync_from_menu()
-    assert ORCHARD not in state()["titles"], state()
+    assert state()["titles"].count(ORCHARD) == count - 1, state()
 
 
 def mark_new_from_menu():
@@ -192,13 +197,14 @@ def mark_new_from_menu():
 
 
 def archived_elsewhere():
+    count = state()["titles"].count(CLOCKMAKER)
     readeck().archive(bookmark(CLOCKMAKER)["id"])
-    # reader-hub polls Readeck every 2 s: sync until the client hears of it.
+    # reader-hub polls Readeck every 2 s: sync until the client hears of it. Miniflux's copy stays.
     for _ in range(10):
         sync_from_menu()
-        if CLOCKMAKER not in state()["titles"]:
+        if state()["titles"].count(CLOCKMAKER) == count - 1:
             return
-    raise AssertionError(f"{CLOCKMAKER!r} still listed: {state()}")
+    raise AssertionError(f"Readeck's {CLOCKMAKER!r} still listed: {state()}")
 
 
 def added_elsewhere():
