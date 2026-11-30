@@ -14,11 +14,9 @@ use crate::document::pdf::PdfOpener;
 use crate::font::{Fonts, font_from_style};
 use crate::geom::{Rectangle, CornerSpec, BorderSpec, halves};
 use crate::context::Context;
-use crate::document::BYTES_PER_PAGE;
 
 const PROGRESS_HEIGHT: f32 = 10.0; // size of reading progress bars
-const LARGEST_BOOK: i32 = 1500;   // page count of largest book, arbitrarily
-const LARGEST_ARTICLE: i32 = 75;
+const PROGRESS_GAP: f32 = 16.0; // space between a progress bar and its percentage
 
 pub struct Book {
     id: Id,
@@ -236,17 +234,11 @@ impl View for Book {
 
             // Progress bar
             if let Status::Reading(progress) = self.info.status() {
-                if let Some(ref reader) = &self.info.reader {
+                if self.info.reader.is_some() {
                     let progress_width = self.rect.width() as i32 - padding - 2 * line_height;
                     let progress_x = self.rect.min.x + padding;
-                    let largest_size = if self.info.identifier.is_empty() {
-                        LARGEST_BOOK
-                    } else {
-                        LARGEST_ARTICLE
-                    };
-                    let pages_size = (reader.pages_count as i32 /
-                          if matches!(&kind[..], "EPUB" | "HTML" | "HTM") {BYTES_PER_PAGE as i32} else {1}
-                          * progress_width / largest_size).clamp(progress_width / 25, progress_width);
+                    // Fixed length, whatever the book's size: every bar reads the same.
+                    let pages_size = progress_width / 2;
                     let curr_size = ((progress * pages_size as f32) as i32).max(2);
 
                     fb.draw_rounded_rectangle_with_border(
@@ -259,7 +251,7 @@ impl View for Book {
                     // Progress percentage
                     let font = font_from_style(fonts, &MD_SIZE, dpi);
                     let plan = font.plan(&format!("{:.0}%", progress * 100.0), None, None);
-                    let pt = pt!(progress_x + pages_size + scale_by_dpi(7.0, dpi) as i32,
+                    let pt = pt!(progress_x + pages_size + scale_by_dpi(PROGRESS_GAP, dpi) as i32,
                                  progress_y + x_height / 2);
                     font.render(fb, scheme[1], &plan, pt);
                 }
@@ -399,16 +391,10 @@ impl View for Book {
             },
             // draw progress bar and percentage
             Status::Reading(progress) => {
-                if let Some(ref reader) = &self.info.reader {
+                if self.info.reader.is_some() {
                     let progress_height = scale_by_dpi(PROGRESS_HEIGHT, dpi) as i32;
-                    let largest_size = if self.info.identifier.is_empty() {
-                        LARGEST_BOOK
-                    } else {
-                        LARGEST_ARTICLE
-                    };
-                    let pages_size = (reader.pages_count as i32 /
-                          if matches!(&kind[..], "EPUB" | "HTML" | "HTM") {BYTES_PER_PAGE as i32} else {1}
-                          * width / largest_size).clamp(width / 25, width);
+                    // Fixed length, whatever the book's size: every bar reads the same.
+                    let pages_size = width / 3;
                     let curr_size = start_x + ((progress * pages_size as f32) as i32).max(2);
                     let start_y = self.rect.max.y - progress_height - x_height / 2;
                     fb.draw_rounded_rectangle_with_border(
@@ -420,7 +406,7 @@ impl View for Book {
 
                     let font = font_from_style(fonts, &MD_SIZE, dpi);
                     let plan = font.plan(&format!("{:.0}%", progress * 100.0), None, None);
-                    let pt = pt!(start_x + pages_size.min(width) + scale_by_dpi(7.0, dpi) as i32, //self.rect.max.x - padding - plan.width,
+                    let pt = pt!(start_x + pages_size.min(width) + scale_by_dpi(PROGRESS_GAP, dpi) as i32, //self.rect.max.x - padding - plan.width,
                                  start_y + x_height / 2);
                     font.render(fb, scheme[1], &plan, pt);
                 }
