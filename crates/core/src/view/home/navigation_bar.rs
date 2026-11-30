@@ -7,7 +7,7 @@ use crate::view::{View, Event, Hub, Bus, Id, ID_FEEDER, RenderQueue, RenderData}
 use crate::view::{SMALL_BAR_HEIGHT, THICKNESS_MEDIUM};
 use crate::unit::scale_by_dpi;
 use crate::view::filler::Filler;
-use super::directories_bar::DirectoriesBar;
+use super::directories_bar::{DirectoriesBar, display_order};
 use crate::gesture::GestureEvent;
 use crate::color::SEPARATOR_NORMAL;
 use crate::context::Context;
@@ -179,10 +179,12 @@ impl NavigationBar {
                 dirs_bar.shift(pt!(0, y_shift));
                 if !last.starts_with(current) || !current.starts_with(&first) {
                     if current == path.as_ref() {
-                        dirs_bar.update_content(path_dirs, path.as_ref(), &mut context.fonts);
+                        let ordered = display_order(path_dirs, |d| context.library.dir_rank(d));
+                        dirs_bar.update_content(&ordered, path.as_ref(), &mut context.fonts);
                     } else {
                         if let Some(dirs) = dirs_from_path.remove(&current) {
-                            dirs_bar.update_content(&dirs, path.as_ref(), &mut context.fonts);
+                            let ordered = display_order(&dirs, |d| context.library.dir_rank(d));
+                            dirs_bar.update_content(&ordered, path.as_ref(), &mut context.fonts);
                         }
                     }
                 } else if current == last {

@@ -5,7 +5,7 @@ use crate::library::{Library, VirtualDirs};
 use crate::metadata::{Info, ReaderInfo, SimpleStatus};
 use crate::reader_hub::domain::file_name;
 use crate::reader_hub::domain::types::{LocalStatus, NativeDoc, NativePlan, Reply, ServerDoc};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 pub fn info_from_manifest_document(doc: &ServerDoc) -> Info {
@@ -167,7 +167,12 @@ pub fn set_status(lib: &mut Library, manifest: &Reply, id: &str, status: LocalSt
 /// group is `<group>/<library>`, any other `<library>`. Names are made safe for a path, and
 /// unique among lone libraries and groups at the top, and among a group's libraries inside it.
 pub fn virtual_dirs(manifest: &Reply) -> VirtualDirs {
+    // A lone collection keeps its name whatever the order: reserve them before the groups'.
     let mut top = HashSet::new();
+    let mut lone = VecDeque::new();
+    for l in manifest.libraries.iter().filter(|l| !manifest.groups.iter().any(|g| g.id == l.group)) {
+        lone.push_back(unique(safe(&l.name), &mut top));
+    }
     // Group ID → (its directory, the names taken in it), from its first library on.
     let mut groups: HashMap<&str, (String, HashSet<String>)> = HashMap::new();
     let order = manifest
@@ -175,7 +180,7 @@ pub fn virtual_dirs(manifest: &Reply) -> VirtualDirs {
         .iter()
         .map(|l| {
             let dir = match manifest.groups.iter().find(|g| g.id == l.group) {
-                None => PathBuf::from(unique(safe(&l.name), &mut top)),
+                None => PathBuf::from(lone.pop_front().unwrap()),
                 Some(g) => {
                     let (name, taken) = groups
                         .entry(&g.id)
@@ -290,6 +295,21 @@ mod tests {
         let m = with_libraries(&[("g", "Auteurs")], &[("readeck", "Readeck", ""), ("g:A", "A", "g"), ("g:B", "B", "g")]);
         assert_eq!(dir_paths(&m), paths(&["Readeck", "Auteurs/A", "Auteurs/B"]));
         assert_eq!(virtual_dirs(&m).order[1].1, paths(&["d1-v1.epub"]));
+    }
+
+    #[test]
+    fn virtual_dirs_keep_manifest_order() {
+        let m = with_libraries(
+            &[("g", "Auteurs")],
+            &[("z", "Zeta", ""), ("g:B", "B", "g"), ("a", "Alpha", ""), ("g:A", "A", "g")],
+        );
+        assert_eq!(dir_paths(&m), paths(&["Zeta", "Auteurs/B", "Alpha", "Auteurs/A"]));
+    }
+
+    #[test]
+    fn virtual_dirs_lone_collection_keeps_its_name() {
+        let m = with_libraries(&[("v", "Veille")], &[("v:go", "go", "v"), ("veille", "Veille", "")]);
+        assert_eq!(dir_paths(&m), paths(&["Veille (2)/go", "Veille"]));
     }
 
     #[test]

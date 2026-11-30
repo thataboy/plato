@@ -138,6 +138,14 @@ impl Library {
         self.virtual_dirs = dirs;
     }
 
+    /// Position of `dir` in the server's order: the first library at or under it. `None`
+    /// without virtual directories, or when no library is there.
+    pub fn dir_rank(&self, dir: &Path) -> Option<usize> {
+        let vd = self.virtual_dirs.as_ref()?;
+        let relat = dir.strip_prefix(&self.home).unwrap_or(dir);
+        vd.order.iter().position(|(d, _)| d.starts_with(relat))
+    }
+
     /// `list` with virtual directories: a directory holds the next components of the
     /// libraries under it, and every document of the libraries in or under it once (first
     /// library, then rank). So `home` holds every document once, `home/<group>` the union of
@@ -959,6 +967,22 @@ mod tests {
         let (_, dirs) = lib.list(&lib.home, None, true);
         let expected: BTreeSet<PathBuf> = ["Readeck", "Other"].iter().map(|n| lib.home.join(n)).collect();
         assert_eq!(dirs, expected);
+    }
+
+    #[test]
+    fn dir_rank_is_first_appearance() {
+        let (_home, mut lib) = library("dir_rank_is_first_appearance", &["a", "b", "c"]);
+        lib.set_virtual_dirs(Some(vd(&[("Zeta", &["a"]), ("Auteurs/B", &["b"]), ("Alpha", &["c"]), ("Auteurs/A", &["a"])])));
+        let rank = |n: &str| lib.dir_rank(&lib.home.join(n));
+        assert_eq!(rank("Zeta"), Some(0));
+        assert_eq!(rank("Auteurs"), Some(1));
+        assert_eq!(rank("Alpha"), Some(2));
+        assert_eq!(rank("Auteurs/B"), Some(1));
+        assert_eq!(rank("Auteurs/A"), Some(3));
+        assert_eq!(rank("Nope"), None);
+        assert_eq!(rank("AuteursX"), None);
+        lib.set_virtual_dirs(None);
+        assert_eq!(lib.dir_rank(&lib.home.join("Zeta")), None);
     }
 
     #[test]
