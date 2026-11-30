@@ -7,7 +7,7 @@ use crate::font::{font_from_style, Fonts, NORMAL_STYLE};
 use crate::framebuffer::{Framebuffer, UpdateMode};
 use crate::geom::Rectangle;
 use crate::gesture::GestureEvent;
-use crate::input::DeviceEvent;
+use crate::input::{ButtonStatus, DeviceEvent};
 use crate::view::{Bus, Event, Hub, Id, RenderData, RenderQueue, View, ViewId, ID_FEEDER};
 use qrcode::{Color, EcLevel, QrCode};
 
@@ -54,7 +54,12 @@ impl View for QrOverlay {
                 hub.send(Event::Close(ViewId::QrCode)).ok();
                 true
             }
-            Event::Gesture(..) | Event::Device(DeviceEvent::Finger { .. }) => true,
+            // A page button closes the code instead of turning the page behind it.
+            Event::Device(DeviceEvent::Button { status: ButtonStatus::Pressed, .. }) => {
+                hub.send(Event::Close(ViewId::QrCode)).ok();
+                true
+            }
+            Event::Gesture(..) | Event::Device(DeviceEvent::Finger { .. } | DeviceEvent::Button { .. }) => true,
             _ => false,
         }
     }
