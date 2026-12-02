@@ -26,10 +26,10 @@ PRE_UP_SCRIPT=$SCRIPTS_DIR/wifi-pre-up.sh
 
 case "$POWER_TOGGLE" in
 	wmt)
-		insmod "$MODULE_PATH"/wmt_drv.ko
-		insmod "$MODULE_PATH"/wmt_chrdev_wifi.ko
-		insmod "$MODULE_PATH"/wmt_cdev_bt.ko
-		insmod "${MODULE_PATH}/${WIFI_MODULE}.ko"
+		# Nickel loads these at boot and wifi-disable.sh keeps them loaded.
+		for MODULE in wmt_drv wmt_chrdev_wifi wmt_cdev_bt "$WIFI_MODULE"; do
+			grep -q "^${MODULE}\b" /proc/modules || insmod "${MODULE_PATH}/${MODULE}.ko"
+		done
 		echo 0xDB9DB9 > /proc/driver/wmt_dbg
 		echo 7 9 0 > /proc/driver/wmt_dbg
 		sleep 1
@@ -68,7 +68,9 @@ if [ "$WIFI_MODULE" = moal ]; then
 	fi
 fi
 
-if [ -e /drivers/"${PLATFORM}/${WIFI_MODULE}.ko" ]; then
+if grep -q "^${WIFI_MODULE}\b" /proc/modules; then
+	:
+elif [ -e /drivers/"${PLATFORM}/${WIFI_MODULE}.ko" ]; then
 	# shellcheck disable=SC2086
 	insmod /drivers/"${PLATFORM}/${WIFI_MODULE}".ko$MODULE_PARAMETERS
 else

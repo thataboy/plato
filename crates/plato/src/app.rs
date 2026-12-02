@@ -326,6 +326,22 @@ fn read_radio() -> Radio {
     }
 }
 
+/// Logs what the driver reports about the signal, once per connection: the signal level shown
+/// comes from `/proc/net/wireless`, whose scale differs between Wi-Fi drivers.
+fn log_signal() {
+    thread::spawn(|| {
+        let interface = env::var("INTERFACE").unwrap_or_default();
+        let wireless = std::fs::read_to_string("/proc/net/wireless").unwrap_or_default();
+        let line = wireless.lines().find(|l| l.trim_start().starts_with(&format!("{interface}:")))
+                           .unwrap_or("none").trim().to_string();
+        let poll = Command::new("wpa_cli").args(["-i", &interface, "signal_poll"]).output()
+                          .map(|o| String::from_utf8_lossy(&o.stdout).split_whitespace().collect::<Vec<_>>().join(" "))
+                          .unwrap_or_default();
+        eprintln!("wifi: {} signal: /proc/net/wireless: {line}; signal_poll: {poll}",
+                  Local::now().format("%Y-%m-%d %H:%M:%S"));
+    });
+}
+
 #[derive(PartialEq, Eq)]
 enum VoyageMotion {
     Finger(i32),
@@ -581,8 +597,17 @@ pub fn run() -> Result<(), Error> {
     let mut stock_suspend_baseline = None;
     let mut next_event = startup_book.map(|book| Event::Open(Box::new(book)));
     // The radio check runs once the previous event is fully handled, whichever way its arm ended.
+    let mut signal_logged = !VOYAGE && matches!(context.wifi.radio(), Radio::Connected(_));
+    if signal_logged {
+        log_signal();
+    }
     while let Some(mut evt) = next_event.take().or_else(|| {
         if radio_watch.changed(context.wifi.radio()) {
+            let connected = matches!(context.wifi.radio(), Radio::Connected(_));
+            if connected && !signal_logged && !VOYAGE {
+                log_signal();
+            }
+            signal_logged = connected;
             return Some(Event::WifiChanged);
         }
         rx.recv().ok()
