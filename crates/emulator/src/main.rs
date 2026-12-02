@@ -57,7 +57,6 @@ use plato_core::view::wikipedia::Wiki;
 pub const APP_NAME: &str = "Plato";
 const DEFAULT_ROTATION: i8 = 1;
 
-const CLOCK_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const WIFI_POLL_INTERVAL: Duration = Duration::from_secs(3);
 
 /// Also the action to carry out for the Wi-Fi manager's start.
@@ -294,7 +293,7 @@ fn main() -> Result<(), Error> {
     let tx3 = tx.clone();
     thread::spawn(move || {
         loop {
-            thread::sleep(CLOCK_REFRESH_INTERVAL);
+            thread::sleep(plato_core::view::wall_clock::until_next_minute());
             tx3.send(Event::ClockTick).ok();
         }
     });
