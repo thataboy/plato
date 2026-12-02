@@ -122,7 +122,7 @@ Tap gestures by region:
 - *NS* (North Strip): bring up the book menu.
 - *NWC* (North-West Corner): previous location.
 - *NEC* (North-East Corner): toggle bookmark.
-- *SWC* (South-West Corner): toggle the table of contents in normal mode, previous page in search mode.
+- *SWC* (South-West Corner): toggle the frontlight in normal mode (the table of contents stays reachable from the bars), previous page in search mode.
 - *SEC* (South-East Corner): go to page in normal mode, next page in search mode.
 
 While reading epub or html, tap the bottom edge of the screen to toggle the progress bar.

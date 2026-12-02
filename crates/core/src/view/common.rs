@@ -52,6 +52,10 @@ pub fn transfer_notifications(view1: &mut dyn View, view2: &mut dyn View, rq: &m
     for index in (0..view1.len()).rev() {
         if view1.child(index).is::<Notification>() {
             let mut child = view1.children_mut().remove(index);
+            // A light notification is about the view being left.
+            if matches!(child.view_id(), Some(ViewId::LightNotif(_))) {
+                continue;
+            }
             if view2.rect() != view1.rect() {
                 let (tx, _rx) = mpsc::channel();
                 child.resize(*view2.rect(), &tx, rq, context);

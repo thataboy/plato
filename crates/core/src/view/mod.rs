@@ -28,6 +28,7 @@ pub mod dialog;
 pub mod notification;
 pub mod intermission;
 pub mod frontlight;
+pub mod light_gesture;
 pub mod presets_list;
 pub mod preset;
 pub mod theme;
@@ -539,6 +540,7 @@ pub enum ViewId {
     TopBottomBars,
     TableOfContents,
     MessageNotif(Id),
+    LightNotif(Id),
     SubMenu(u8),
     Scrubber,
     ThemeMenu,

@@ -37,6 +37,7 @@ use crate::view::menu::{Menu, MenuKind};
 use crate::view::menu_entry::MenuEntry;
 use crate::view::search_bar::SearchBar;
 use crate::view::notification::Notification;
+use crate::view::light_gesture::{edge_swipe, stroke_ends, shelf_stroke, adjust_light, band_width, has_warmth};
 use super::top_bar::TopBar;
 use self::address_bar::AddressBar;
 use self::navigation_bar::NavigationBar;
@@ -1439,8 +1440,36 @@ impl Home {
     }
 }
 
+impl Home {
+    fn update_frontlight_icon(&mut self, rq: &mut RenderQueue, context: &mut Context) {
+        if let Some(index) = locate::<TopBar>(self) {
+            self.child_mut(index).downcast_mut::<TopBar>().unwrap()
+                .update_frontlight_icon(rq, context);
+        }
+    }
+}
+
 impl View for Home {
     fn handle_event(&mut self, evt: &Event, hub: &Hub, _bus: &mut Bus, rq: &mut RenderQueue, context: &mut Context) -> bool {
+        if let Event::Gesture(ref ge) = *evt {
+            if let Some((start, end)) = stroke_ends(ge) {
+                if let Some((edge, up)) = edge_swipe(start, end, self.rect, band_width(), has_warmth()) {
+                    let above: Vec<Rectangle> = self.children[self.shelf_index + 1..]
+                        .iter()
+                        .filter(|c| !matches!(c.view_id(), Some(ViewId::LightNotif(_))))
+                        .map(|c| *c.rect())
+                        .collect();
+                    if shelf_stroke(start, end, *self.children[self.shelf_index].rect(), &above) {
+                        let switched_on = adjust_light(edge, up, self.rect.height() as i32, &mut self.children, hub, rq, context);
+                        if switched_on {
+                            self.update_frontlight_icon(rq, context);
+                        }
+                        return true;
+                    }
+                }
+            }
+        }
+
         match *evt {
             Event::Gesture(GestureEvent::Swipe { dir, start, end, .. }) => {
                 match dir {
@@ -1833,10 +1862,7 @@ impl View for Home {
                 true
             },
             Event::ToggleFrontlight => {
-                if let Some(index) = locate::<TopBar>(self) {
-                    self.child_mut(index).downcast_mut::<TopBar>().unwrap()
-                        .update_frontlight_icon(rq, context);
-                }
+                self.update_frontlight_icon(rq, context);
                 true
             },
             Event::Reseed => {

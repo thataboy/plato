@@ -74,6 +74,46 @@ impl Notification {
             view_id,
         }
     }
+
+    pub fn new_light(text: String, hub: &Hub, rq: &mut RenderQueue, context: &mut Context) -> Notification {
+        let id = ID_FEEDER.next();
+        let view_id = ViewId::LightNotif(id);
+        let hub2 = hub.clone();
+
+        thread::spawn(move || {
+            thread::sleep(NOTIFICATION_CLOSE_DELAY);
+            hub2.send(Event::Close(view_id)).ok();
+        });
+
+        let (rect, max_width) = Self::light_layout(&text, context);
+
+        rq.add(RenderData::new(id, rect, UpdateMode::Gui));
+
+        Notification {
+            id,
+            rect,
+            children: Vec::new(),
+            text,
+            max_width,
+            index: 0,
+            view_id,
+        }
+    }
+
+    fn light_layout(text: &str, context: &mut Context) -> (Rectangle, i32) {
+        let dpi = CURRENT_DEVICE.dpi;
+        let (width, _) = context.display.dims;
+        let small_height = scale_by_dpi(SMALL_BAR_HEIGHT, dpi) as i32;
+        let font = font_from_style(&mut context.fonts, &NORMAL_STYLE, dpi);
+        let x_height = font.x_heights.0 as i32;
+        let padding = font.em() as i32;
+        let max_width = width as i32 - 5 * padding;
+        let plan = font.plan(text, Some(max_width), None);
+        let dialog_width = plan.width + 3 * padding;
+        let dx = (width as i32 - dialog_width) / 2;
+        let dy = small_height + padding;
+        (rect![dx, dy, dx + dialog_width, dy + 7 * x_height], max_width)
+    }
 }
 
 impl View for Notification {
@@ -110,6 +150,10 @@ impl View for Notification {
     }
 
     fn resize(&mut self, _rect: Rectangle, _hub: &Hub, _rq: &mut RenderQueue, context: &mut Context) {
+        if matches!(self.view_id, ViewId::LightNotif(_)) {
+            (self.rect, self.max_width) = Self::light_layout(&self.text, context);
+            return;
+        }
         let dpi = CURRENT_DEVICE.dpi;
         let (width, height) = context.display.dims;
         let small_height = scale_by_dpi(SMALL_BAR_HEIGHT, dpi) as i32;

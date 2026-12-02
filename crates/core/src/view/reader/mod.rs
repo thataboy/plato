@@ -26,6 +26,7 @@ use septem::{Roman, Digit};
 use rand_core::RngCore;
 use crate::input::{DeviceEvent, FingerStatus, ButtonCode, ButtonStatus};
 use crate::framebuffer::{Framebuffer, UpdateMode, Pixmap};
+use crate::view::light_gesture::{edge_swipe, stroke_ends, adjust_light, band_width, has_warmth, only_notifications};
 use crate::view::{View, Event, AppCmd, Hub, Bus, RenderQueue, RenderData};
 use crate::view::{ViewId, Id, ID_FEEDER, EntryKind, EntryId, SliderId};
 use crate::view::{SMALL_BAR_HEIGHT, BIG_BAR_HEIGHT, THICKNESS_MEDIUM};
@@ -3629,6 +3630,17 @@ impl Reader {
 
 impl View for Reader {
     fn handle_event(&mut self, evt: &Event, hub: &Hub, _bus: &mut Bus, rq: &mut RenderQueue, context: &mut Context) -> bool {
+        if let Event::Gesture(ref ge) = *evt {
+            if only_notifications(&self.children) {
+                if let Some((start, end)) = stroke_ends(ge) {
+                    if let Some((edge, up)) = edge_swipe(start, end, self.rect, band_width(), has_warmth()) {
+                        adjust_light(edge, up, self.rect.height() as i32, &mut self.children, hub, rq, context);
+                        return true;
+                    }
+                }
+            }
+        }
+
         match *evt {
             Event::Gesture(GestureEvent::Rotate { quarter_turns, .. }) if quarter_turns != 0 => {
                 let (_, dir) = CURRENT_DEVICE.mirroring_scheme();
@@ -4176,7 +4188,7 @@ impl View for Reader {
                                         self.quit(context);
                                         hub.send(Event::Back).ok();
                                     } else {
-                                        hub.send(Event::Show(ViewId::TableOfContents)).ok();
+                                        hub.send(Event::ToggleFrontlight).ok();
                                     }
                                 } else {
                                     self.go_to_neighbor(CycleDir::Previous, hub, rq, context);
