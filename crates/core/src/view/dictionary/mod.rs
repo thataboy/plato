@@ -14,7 +14,7 @@ use crate::document::{Document, Location};
 use crate::document::html::HtmlDocument;
 use crate::helpers::trim_non_alphanumeric;
 use crate::view::common::{locate_by_id, locate};
-use crate::view::common::{toggle_main_menu, toggle_battery_menu, toggle_clock_menu};
+use crate::view::common::{toggle_main_menu, toggle_battery_menu, toggle_clock_menu, toggle_wifi_menu};
 use crate::gesture::GestureEvent;
 use crate::color::BLACK;
 use crate::context::Context;
@@ -569,6 +569,10 @@ impl View for Dictionary {
             },
             Event::ToggleNear(ViewId::BatteryMenu, rect) => {
                 toggle_battery_menu(self, rect, None, rq, context);
+                true
+            },
+            Event::ToggleNear(ViewId::WifiMenu, rect) => {
+                toggle_wifi_menu(self, rect, None, rq, context);
                 true
             },
             Event::ToggleNear(ViewId::ClockMenu, rect) => {

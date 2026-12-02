@@ -141,11 +141,13 @@ Dans la barre du haut (`view/top_bar.rs`), à gauche de la batterie :
 ```
  ⌂  Reader hub           19 h 52    ▂▄▆  ▮▮▮▯  ☀  ☰     connectée, signal
  ⌂  Reader hub           19 h 52    ▂▄▆  ▮▮▮▯  ☀  ☰     grisée : allumée, pas connectée
- ⌂  Reader hub           19 h 52         ▮▮▮▯  ☀  ☰     rien : radio éteinte
+ ⌂  Reader hub           19 h 52    ▂▄̸▆  ▮▮▮▯  ☀  ☰     grisée et barrée : radio éteinte
 ```
 
-Icônes SVG à dessiner dans `icons/`, dans le style des icônes existantes (batterie, luminosité). Le
-rafraîchissement se fait aux changements d'état, pas en continu.
+Icônes SVG dans `icons/`, un éventail Wi‑Fi comme celui de Nickel : arcs inactifs en gris, point et
+arcs du niveau en noir ; tout gris pendant la recherche ; tout noir au niveau 3 ou si le niveau est
+inconnu ; gris barré de noir quand la radio est éteinte. L'indicateur est donc toujours visible et
+toujours touchable. Le rafraîchissement se fait aux changements d'état, pas en continu.
 
 ### La synchro
 

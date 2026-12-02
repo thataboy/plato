@@ -18,7 +18,7 @@ pub enum WifiMode {
 pub enum Radio {
     Off,
     On,
-    /// Signal level in `0..=3`, `None` when unknown.
+    /// Signal level in `1..=3`, `None` when unknown.
     Connected(Option<u8>),
 }
 
@@ -192,6 +192,28 @@ impl Lease {
         }
     }
 }
+
+/// Signal level `1..=3` from the "link quality" column of `/proc/net/wireless`
+/// (the driver's scale tops out at 70). Thresholds, to tune on the device:
+/// 1 up to 23, 2 up to 46, 3 above. `None` when the interface or the value is missing.
+pub fn signal_level(proc_net_wireless: &str, interface: &str) -> Option<u8> {
+    let rest = proc_net_wireless.lines().find_map(|l| l.trim_start().strip_prefix(interface)?.strip_prefix(':'))?;
+    let quality: f32 = rest.split_whitespace().nth(1)?.trim_end_matches('.').parse().ok()?;
+    Some(match quality {
+        q if q <= 23.0 => 1,
+        q if q <= 46.0 => 2,
+        _ => 3,
+    })
+}
+
+/// Whether `/proc/net/route` holds a default route (destination `00000000`) through `interface`.
+pub fn has_default_route(proc_net_route: &str, interface: &str) -> bool {
+    proc_net_route.lines().any(|l| {
+        let mut f = l.split_whitespace();
+        f.next() == Some(interface) && f.next() == Some("00000000")
+    })
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -380,6 +402,52 @@ mod tests {
         assert_eq!(m.set_mode(WifiMode::Always, t0), None);
         assert_eq!(m.resume(t0), Some(Action::SwitchOn));
         assert_eq!(m.request(Use::Explicit, t0), Ok(Some(Action::Scan)));
+    }
+
+    const WIRELESS: &str = "Inter-| sta-|   Quality        |   Discarded packets               | Missed | WE
+ face | tus | link level noise |  nwid  crypt   frag  retry   misc | beacon | 22
+ wlan0: 0000   54.  -56.  -256        0      0      0      0      0        0
+";
+
+    fn wireless(link: &str) -> String {
+        WIRELESS.replace("54.", link)
+    }
+
+    #[test]
+    fn signal_from_real_format() {
+        assert_eq!(signal_level(WIRELESS, "wlan0"), Some(3));
+    }
+
+    #[test]
+    fn signal_thresholds() {
+        assert_eq!(signal_level(&wireless("1."), "wlan0"), Some(1));
+        assert_eq!(signal_level(&wireless("23."), "wlan0"), Some(1));
+        assert_eq!(signal_level(&wireless("24."), "wlan0"), Some(2));
+        assert_eq!(signal_level(&wireless("46."), "wlan0"), Some(2));
+        assert_eq!(signal_level(&wireless("47."), "wlan0"), Some(3));
+        assert_eq!(signal_level(&wireless("0."), "wlan0"), Some(1));
+    }
+
+    #[test]
+    fn signal_missing_or_unreadable() {
+        assert_eq!(signal_level(WIRELESS, "eth0"), None);
+        assert_eq!(signal_level("", "wlan0"), None);
+        assert_eq!(signal_level(&wireless("x"), "wlan0"), None);
+        assert_eq!(signal_level(" wlan0: 0000", "wlan0"), None);
+    }
+
+    const ROUTE: &str = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+wlan0\t00000000\t0100A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0
+wlan0\t0000A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
+";
+
+    #[test]
+    fn default_route() {
+        assert!(has_default_route(ROUTE, "wlan0"));
+        let link_only: String = ROUTE.lines().filter(|l| !l.contains("\t00000000\t0100")).collect::<Vec<_>>().join("\n");
+        assert!(!has_default_route(&link_only, "wlan0"));
+        assert!(!has_default_route(ROUTE, "eth0"));
+        assert!(!has_default_route("", "wlan0"));
     }
 
     #[test]

@@ -117,9 +117,15 @@ impl Intermission {
     }
 }
 
+/// The sleep screen keeps the input from the views beneath, but lets the background updates
+/// through: dropped, they would leave a stale screen at wake-up, which only redraws.
+fn captures(evt: &Event) -> bool {
+    !matches!(evt, Event::ReaderHub(..) | Event::WifiChanged)
+}
+
 impl View for Intermission {
-    fn handle_event(&mut self, _evt: &Event, _hub: &Hub, _bus: &mut Bus, _rq: &mut RenderQueue, _context: &mut Context) -> bool {
-        true
+    fn handle_event(&mut self, evt: &Event, _hub: &Hub, _bus: &mut Bus, _rq: &mut RenderQueue, _context: &mut Context) -> bool {
+        captures(evt)
     }
 
     fn render(&self, fb: &mut dyn Framebuffer, _rect: Rectangle, fonts: &mut Fonts) {
@@ -226,5 +232,19 @@ impl View for Intermission {
 
     fn id(&self) -> Id {
         self.id
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gesture::GestureEvent;
+    use crate::reader_hub::worker::{Notice, StatusLine};
+
+    #[test]
+    fn background_updates_pass_the_sleep_screen() {
+        assert!(!captures(&Event::WifiChanged));
+        assert!(!captures(&Event::ReaderHub(Notice::Status(StatusLine::Unreachable))));
+        assert!(captures(&Event::Gesture(GestureEvent::Tap(pt!(0, 0)))));
     }
 }

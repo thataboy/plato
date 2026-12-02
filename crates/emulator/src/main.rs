@@ -440,11 +440,12 @@ fn main() -> Result<(), Error> {
             }
         }
 
+        if context.wifi.radio() != radio {
+            radio = context.wifi.radio();
+            tx.send(Event::WifiChanged).ok();
+        }
+
         while let Ok(evt) = rx.recv_timeout(Duration::from_millis(20)) {
-            if context.wifi.radio() != radio {
-                radio = context.wifi.radio();
-                tx.send(Event::WifiChanged).ok();
-            }
             match evt {
                 Event::Open(info) => {
                     let rotation = context.display.rotation;
@@ -630,7 +631,9 @@ fn main() -> Result<(), Error> {
                     if context.wifi.radio() == Radio::Off || context.online {
                         continue;
                     }
-                    context.wifi.observe(Radio::Connected(None), Instant::now());
+                    if !matches!(context.wifi.radio(), Radio::Connected(_)) {
+                        context.wifi.observe(Radio::Connected(None), Instant::now());
+                    }
                     context.online = true;
                     plato_core::reader_hub::ui::net_up(&context);
                     if !view.is::<Home>() {
@@ -688,7 +691,11 @@ fn main() -> Result<(), Error> {
                     break 'outer;
                 },
                 _ => {
-                    handle_event(view.as_mut(), &evt, &tx, &mut bus, &mut rq, &mut context);
+                    // Under the sleep screen, the views update without drawing: a render would redraw the
+                    // sleep screen (and reopen its cover) over them. The wake-up's expose draws them.
+                    let mut scratch = RenderQueue::new();
+                    let rq = if locate::<Intermission>(view.as_ref()).is_some() { &mut scratch } else { &mut rq };
+                    handle_event(view.as_mut(), &evt, &tx, &mut bus, rq, &mut context);
                 },
             }
         }

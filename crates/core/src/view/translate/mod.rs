@@ -12,7 +12,7 @@ use crate::view::{SMALL_BAR_HEIGHT, BIG_BAR_HEIGHT, THICKNESS_MEDIUM};
 use crate::document::{Document, Location};
 use crate::document::html::HtmlDocument;
 use crate::view::common::{locate, locate_by_id};
-use crate::view::common::{toggle_main_menu, toggle_battery_menu, toggle_clock_menu};
+use crate::view::common::{toggle_main_menu, toggle_battery_menu, toggle_clock_menu, toggle_wifi_menu};
 use crate::gesture::GestureEvent;
 use crate::input::{DeviceEvent, ButtonCode, ButtonStatus};
 use crate::color::BLACK;
@@ -419,6 +419,10 @@ impl View for Translate {
             },
             Event::ToggleNear(ViewId::BatteryMenu, rect) => {
                 toggle_battery_menu(self, rect, None, rq, context);
+                true
+            },
+            Event::ToggleNear(ViewId::WifiMenu, rect) => {
+                toggle_wifi_menu(self, rect, None, rq, context);
                 true
             },
             Event::ToggleNear(ViewId::ClockMenu, rect) => {

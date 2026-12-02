@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
-use plato_core::wifi::{Action, Radio, Use, WifiManager};
+use plato_core::wifi::{self, Action, Radio, Use, WifiManager};
 use plato_core::anyhow::{Error, Context as ResultExt, format_err};
 use plato_core::chrono::Local;
 use plato_core::framebuffer::{Framebuffer, UpdateMode};
@@ -310,18 +310,24 @@ fn run_wifi_script(action: Action) {
     }
 }
 
-/// The Kobo's radio: on when its interface is up, connected when it has an address.
+/// The Kobo's radio: on when its interface is up, connected when it has a default route.
 fn read_radio() -> Radio {
-    let up = env::var("INTERFACE").ok()
-                .and_then(|i| std::fs::read_to_string(format!("/sys/class/net/{i}/flags")).ok())
+    let Ok(interface) = env::var("INTERFACE") else { return Radio::Off };
+    let up = std::fs::read_to_string(format!("/sys/class/net/{interface}/flags")).ok()
                 .and_then(|f| i64::from_str_radix(f.trim().trim_start_matches("0x"), 16).ok())
                 .is_some_and(|flags| flags & 1 != 0);
     if !up {
         return Radio::Off;
     }
-    let address = Command::new("scripts/ip.sh").output()
-                         .is_ok_and(|o| !o.stdout.trim_ascii().is_empty());
-    if address { Radio::Connected(None) } else { Radio::On }
+    let routed = std::fs::read_to_string("/proc/net/route")
+                     .is_ok_and(|r| wifi::has_default_route(&r, &interface));
+    if routed {
+        let level = std::fs::read_to_string("/proc/net/wireless").ok()
+                        .and_then(|w| wifi::signal_level(&w, &interface));
+        Radio::Connected(level)
+    } else {
+        Radio::On
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -582,11 +588,14 @@ pub fn run() -> Result<(), Error> {
     let mut stock_suspend_baseline = None;
     let mut next_event = startup_book.map(|book| Event::Open(Box::new(book)));
     let mut radio = context.wifi.radio();
-    while let Some(mut evt) = next_event.take().or_else(|| rx.recv().ok()) {
+    // The radio check runs once the previous event is fully handled, whichever way its arm ended.
+    while let Some(mut evt) = next_event.take().or_else(|| {
         if context.wifi.radio() != radio {
             radio = context.wifi.radio();
-            tx.send(Event::WifiChanged).ok();
+            return Some(Event::WifiChanged);
         }
+        rx.recv().ok()
+    }) {
         #[cfg(feature = "page-profiling")]
         let _tap = if let Event::ProfileTap(point, released) = evt {
             evt = Event::Gesture(GestureEvent::Tap(point));
@@ -829,7 +838,10 @@ pub fn run() -> Result<(), Error> {
                                                    task.id == TaskId::Suspend) {
                             continue;
                         }
-                        context.wifi.observe(Radio::Connected(None), Instant::now());
+                        // Keep a signal level the poll already read.
+                        if !matches!(context.wifi.radio(), Radio::Connected(_)) {
+                            context.wifi.observe(Radio::Connected(None), Instant::now());
+                        }
                         // Both udhcpc and the Wi-Fi poll report the connection.
                         if context.online {
                             continue;
@@ -1438,7 +1450,11 @@ pub fn run() -> Result<(), Error> {
                 }
             },
             _ => {
-                handle_event(view.as_mut(), &evt, &tx, &mut bus, &mut rq, &mut context);
+                // Under the sleep screen, the views update without drawing: a render would redraw the
+                // sleep screen (and reopen its cover) over them. The wake-up's expose draws them.
+                let mut scratch = RenderQueue::new();
+                let rq = if locate::<Intermission>(view.as_ref()).is_some() { &mut scratch } else { &mut rq };
+                handle_event(view.as_mut(), &evt, &tx, &mut bus, rq, &mut context);
             },
         }
 

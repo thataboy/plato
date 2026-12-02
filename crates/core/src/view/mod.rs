@@ -35,6 +35,7 @@ pub mod menu;
 pub mod menu_entry;
 pub mod clock;
 pub mod battery;
+pub mod wifi_indicator;
 pub mod keyboard;
 pub mod key;
 pub mod home;
@@ -482,6 +483,7 @@ pub enum ViewId {
     AnnotationMenu,
     BatteryMenu,
     ClockMenu,
+    WifiMenu,
     SearchTargetMenu,
     SourceLangMenu,
     TargetLangMenu,

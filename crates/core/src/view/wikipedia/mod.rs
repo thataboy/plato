@@ -16,7 +16,7 @@ use crate::context::Context;
 use crate::view::{View, Event, Hub, Bus, RenderQueue, RenderData};
 use crate::view::{ViewId, Id, ID_FEEDER, EntryId, EntryKind};
 use crate::view::{SMALL_BAR_HEIGHT, BIG_BAR_HEIGHT, THICKNESS_MEDIUM};
-use crate::view::common::{locate, locate_by_id, toggle_main_menu, toggle_battery_menu, toggle_clock_menu, get_save_path};
+use crate::view::common::{locate, locate_by_id, toggle_main_menu, toggle_battery_menu, toggle_clock_menu, toggle_wifi_menu, get_save_path};
 use crate::view::filler::Filler;
 use crate::view::image::Image;
 use crate::view::keyboard::Keyboard;
@@ -495,6 +495,10 @@ impl View for Wiki {
             },
             Event::ToggleNear(ViewId::BatteryMenu, rect) => {
                 toggle_battery_menu(self, rect, None, rq, context);
+                true
+            },
+            Event::ToggleNear(ViewId::WifiMenu, rect) => {
+                toggle_wifi_menu(self, rect, None, rq, context);
                 true
             },
             Event::ToggleNear(ViewId::ClockMenu, rect) => {

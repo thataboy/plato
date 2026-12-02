@@ -41,7 +41,7 @@ use self::scrubber::Scrubber;
 use self::bottom_bar::BottomBar;
 use self::results_bar::ResultsBar;
 use crate::view::common::{locate, rlocate, locate_by_id, get_save_path};
-use crate::view::common::{toggle_main_menu, toggle_battery_menu, toggle_clock_menu};
+use crate::view::common::{toggle_main_menu, toggle_battery_menu, toggle_clock_menu, toggle_wifi_menu};
 use crate::view::icon::ICONS_PIXMAPS;
 use crate::view::filler::Filler;
 use crate::view::named_input::NamedInput;
@@ -4503,6 +4503,10 @@ impl View for Reader {
             },
             Event::ToggleNear(ViewId::BatteryMenu, rect) => {
                 toggle_battery_menu(self, rect, None, rq, context);
+                true
+            },
+            Event::ToggleNear(ViewId::WifiMenu, rect) => {
+                toggle_wifi_menu(self, rect, None, rq, context);
                 true
             },
             Event::ToggleNear(ViewId::ClockMenu, rect) => {

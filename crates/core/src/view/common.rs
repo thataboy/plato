@@ -99,11 +99,6 @@ pub fn toggle_main_menu(view: &mut dyn View, rect: Rectangle, enable: Option<boo
                                            EntryId::Launch(AppCmd::TouchEvents)),
                         EntryKind::Command("Rotation Values".to_string(),
                                            EntryId::Launch(AppCmd::RotationValues))];
-        let wifi = [(WifiMode::Always, "Toujours allumé"), (WifiMode::OnDemand, "Autorisé"), (WifiMode::Off, "Éteint")]
-            .into_iter()
-            .map(|(mode, label)| EntryKind::RadioButton(label.to_string(), EntryId::SetWifiMode(mode),
-                                                        context.wifi.mode() == mode))
-            .collect();
         let mut entries = vec![EntryKind::Command("About".to_string(),
                                                   EntryId::About),
                                EntryKind::Command("System Info".to_string(),
@@ -112,7 +107,7 @@ pub fn toggle_main_menu(view: &mut dyn View, rect: Rectangle, enable: Option<boo
                                EntryKind::CheckBox("Invert Colors".to_string(),
                                                    EntryId::ToggleInverted,
                                                    context.fb.inverted()),
-                               EntryKind::SubMenu("Wi-Fi".to_string(), wifi),
+                               EntryKind::SubMenu("Wi-Fi".to_string(), wifi_entries(context)),
                                EntryKind::Separator,
                                EntryKind::SubMenu("Rotate".to_string(), rotate),
                                EntryKind::Separator,
@@ -182,6 +177,32 @@ pub fn toggle_battery_menu(view: &mut dyn View, rect: Rectangle, enable: Option<
         let battery_menu = Menu::new(rect, ViewId::BatteryMenu, MenuKind::DropDown, entries, context);
         rq.add(RenderData::new(battery_menu.id(), *battery_menu.rect(), UpdateMode::Gui));
         view.children_mut().push(Box::new(battery_menu) as Box<dyn View>);
+    }
+}
+
+fn wifi_entries(context: &Context) -> Vec<EntryKind> {
+    [(WifiMode::Always, "Toujours allumé"), (WifiMode::OnDemand, "Autorisé"), (WifiMode::Off, "Éteint")]
+        .into_iter()
+        .map(|(mode, label)| EntryKind::RadioButton(label.to_string(), EntryId::SetWifiMode(mode),
+                                                    context.wifi.mode() == mode))
+        .collect()
+}
+
+/// The main menu's « Wi-Fi » submenu, on its own, opened from the top bar's indicator.
+pub fn toggle_wifi_menu(view: &mut dyn View, rect: Rectangle, enable: Option<bool>, rq: &mut RenderQueue, context: &mut Context) {
+    if let Some(index) = locate_by_id(view, ViewId::WifiMenu) {
+        if let Some(true) = enable {
+            return;
+        }
+        rq.add(RenderData::expose(*view.child(index).rect(), UpdateMode::Gui));
+        view.children_mut().remove(index);
+    } else {
+        if let Some(false) = enable {
+            return;
+        }
+        let wifi_menu = Menu::new(rect, ViewId::WifiMenu, MenuKind::DropDown, wifi_entries(context), context);
+        rq.add(RenderData::new(wifi_menu.id(), *wifi_menu.rect(), UpdateMode::Gui));
+        view.children_mut().push(Box::new(wifi_menu) as Box<dyn View>);
     }
 }
 
