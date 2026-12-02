@@ -366,6 +366,8 @@ enum ExitStatus {
 
 pub fn run() -> Result<(), Error> {
     let mut inactive_since = Instant::now();
+    // Set while a MediaTek Kobo waits for its cable to go before sleeping.
+    let mut suspend_deferred = false;
     let mut exit_status = ExitStatus::Quit;
 
     #[cfg(all(target_arch = "arm", target_env = "musl"))]
@@ -907,7 +909,9 @@ pub fn run() -> Result<(), Error> {
                         schedule_task(TaskId::CheckBattery, Event::CheckBattery,
                                       BATTERY_REFRESH_INTERVAL, &tx, &mut tasks);
                         if tasks.iter().any(|task| task.id == TaskId::Suspend) {
-                            if !context.covered {
+                            if suspend_deferred {
+                                tx.send(Event::Suspend).ok();
+                            } else if !context.covered {
                                 resume(TaskId::Suspend, &mut tasks, view.as_mut(), &tx, &mut rq, &mut context, voyage_wifi.as_ref());
                             }
                         } else {
@@ -963,6 +967,7 @@ pub fn run() -> Result<(), Error> {
                 }
             },
             Event::PrepareSuspend => {
+                suspend_deferred = false;
                 tasks.retain(|task| task.id != TaskId::PrepareSuspend);
                 wait_for_all(&mut updating, &mut context);
                 let path = Path::new(SETTINGS_PATH);
@@ -982,6 +987,24 @@ pub fn run() -> Result<(), Error> {
                               SUSPEND_WAIT_DELAY, &tx, &mut tasks);
             },
             Event::Suspend => {
+                // Unreadable means not charging: a guard that can't read the battery must not
+                // keep the device awake until it is flat (KOReader #16422).
+                let status = context.battery.status();
+                let charging = status.as_ref().is_ok_and(|v| v[0].is_wired());
+                if !CURRENT_DEVICE.may_suspend(charging) {
+                    if !suspend_deferred {
+                        println!("Not suspending while charging (battery: {:?}); retrying every {}s.",
+                                 status.ok().map(|v| v[0]), SUSPEND_WAIT_DELAY.as_secs());
+                        suspend_deferred = true;
+                    }
+                    schedule_task(TaskId::Suspend, Event::Suspend,
+                                  SUSPEND_WAIT_DELAY, &tx, &mut tasks);
+                    continue;
+                }
+                if suspend_deferred {
+                    println!("No longer charging: suspending.");
+                    suspend_deferred = false;
+                }
                 if context.settings.auto_power_off > 0.0 {
                     context.rtc.iter().for_each(|rtc| {
                         rtc.set_alarm(context.settings.auto_power_off)

@@ -297,6 +297,13 @@ impl Device {
                  Model::Sage | Model::Libra2 | Model::LibraColour)
     }
 
+    /// Whether the device may suspend now. MediaTek kernels hang when they suspend while
+    /// charging (KOReader #12221), so these wait for the cable to go.
+    pub fn may_suspend(&self, charging: bool) -> bool {
+        !charging || !matches!(self.model,
+                               Model::Elipsa2E | Model::ClaraBW | Model::ClaraColour | Model::LibraColour)
+    }
+
     pub fn has_power_cover(&self) -> bool {
         matches!(self.model, Model::Sage)
     }
@@ -456,6 +463,19 @@ lazy_static! {
 #[cfg(test)]
 mod tests {
     use super::Device;
+
+    #[test]
+    fn mediatek_devices_do_not_suspend_while_charging() {
+        for (product, model_number) in [("monza", "390"), ("spaColour", "393"),
+                                        ("spaBW", "391"), ("condor", "389")] {
+            let device = Device::new(product, model_number);
+            assert!(!device.may_suspend(true), "{product}");
+            assert!(device.may_suspend(false), "{product}");
+        }
+        let libra_h2o = Device::new("storm", "384");
+        assert!(libra_h2o.may_suspend(true));
+        assert!(libra_h2o.may_suspend(false));
+    }
 
     #[test]
     fn test_device_canonical_rotation() {
