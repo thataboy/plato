@@ -4,7 +4,7 @@ use std::path::Path;
 use anyhow::{Error, Context, format_err};
 use super::{Framebuffer, UpdateMode};
 use crate::color::{Color, WHITE};
-use crate::geom::{Rectangle, lerp};
+use crate::geom::{Point, Rectangle, lerp};
 
 #[derive(Debug, Clone)]
 pub struct Pixmap {
@@ -80,6 +80,32 @@ impl Pixmap {
 }
 
 impl Framebuffer for Pixmap {
+    fn draw_pixmap(&mut self, pixmap: &Pixmap, pt: Point) {
+        let Some(dest) = (pixmap.rect() + pt).intersection(&self.rect()) else {
+            return;
+        };
+        if !self.data.is_empty() && !pixmap.data.is_empty()
+            && self.samples == pixmap.samples && matches!(self.samples, 1 | 3)
+        {
+            let width = dest.width() as usize * self.samples;
+            let source_x = (dest.min.x - pt.x) as usize;
+            let source_y = (dest.min.y - pt.y) as usize;
+            for y in 0..dest.height() as usize {
+                let src = ((source_y + y) * pixmap.width as usize + source_x) * self.samples;
+                let dst = ((dest.min.y as usize + y) * self.width as usize
+                    + dest.min.x as usize) * self.samples;
+                self.data[dst..dst + width].copy_from_slice(&pixmap.data[src..src + width]);
+            }
+            return;
+        }
+        for y in dest.min.y..dest.max.y {
+            for x in dest.min.x..dest.max.x {
+                self.set_pixel(x as u32, y as u32,
+                               pixmap.get_pixel((x - pt.x) as u32, (y - pt.y) as u32));
+            }
+        }
+    }
+
     fn set_pixel(&mut self, x: u32, y: u32, color: Color) {
         if x >= self.width || y >= self.height {
             return;
@@ -207,5 +233,35 @@ impl Framebuffer for Pixmap {
 
     fn height(&self) -> u32 {
         self.height
+    }
+}
+
+#[cfg(test)]
+mod row_copy_tests {
+    use super::*;
+
+    #[test]
+    fn pixmap_copy_matches_pixel_drawing_with_clipping_and_formats() {
+        for (source_samples, dest_samples) in [(1, 1), (3, 3), (1, 3), (3, 1)] {
+            let mut source = Pixmap::new(4, 3, source_samples);
+            for (i, byte) in source.data.iter_mut().enumerate() {
+                *byte = (i * 37 % 256) as u8;
+            }
+            for pt in [pt!(1, 1), pt!(-1, 1), pt!(3, -1)] {
+                let mut actual = Pixmap::new(5, 4, dest_samples);
+                let mut expected = actual.clone();
+                actual.draw_pixmap(&source, pt);
+                for y in 0..source.height {
+                    for x in 0..source.width {
+                        let dx = x as i32 + pt.x;
+                        let dy = y as i32 + pt.y;
+                        if dx >= 0 && dy >= 0 {
+                            expected.set_pixel(dx as u32, dy as u32, source.get_pixel(x, y));
+                        }
+                    }
+                }
+                assert_eq!(actual.data, expected.data);
+            }
+        }
     }
 }

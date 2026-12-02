@@ -676,6 +676,7 @@ pub enum EntryId {
     SetTextAlign(TextAlign),
     SetMarginWidth(i32),
     SetLineHeight(i32),
+    UseReaderDefault(ViewId),
     SetContrastExponent(i32),
     SetContrastGray(i32),
     ResetToDefaults,

@@ -35,7 +35,7 @@ use crate::view::{SMALL_BAR_HEIGHT, BIG_BAR_HEIGHT, THICKNESS_MEDIUM};
 use crate::unit::{scale_by_dpi, mm_to_px};
 use crate::device::CURRENT_DEVICE;
 use crate::helpers::{AsciiExtension, first_n_words, trim_non_alphanumeric, encode_entities, safe_slice};
-use crate::font::{Fonts, font_from_style, SMALL_STYLE};
+use crate::font::{Fonts, font_from_style, NORMAL_STYLE};
 use crate::font::family_names;
 use self::margin_cropper::{MarginCropper, BUTTON_DIAMETER};
 use super::top_bar::TopBar;
@@ -2442,9 +2442,13 @@ impl Reader {
                                      .and_then(|r| r.font_family.clone())
                                      .unwrap_or_else(|| context.settings.reader.font_family.clone());
             families.insert(DEFAULT_FONT_FAMILY.to_string());
-            let entries = families.iter().map(|f| EntryKind::RadioButton(f.clone(),
+            let has_override = self.info.reader.as_ref().and_then(|r| r.font_family.as_ref()).is_some();
+            let mut entries: Vec<EntryKind> = families.iter().map(|f| EntryKind::RadioButton(f.clone(),
                                                                          EntryId::SetFontFamily(f.clone()),
-                                                                         *f == current_family)).collect();
+                                                                         has_override && *f == current_family)).collect();
+            entries.push(EntryKind::Separator);
+            entries.push(EntryKind::RadioButton(format!("Use default ({})", context.settings.reader.font_family),
+                                                EntryId::UseReaderDefault(ViewId::FontFamilyMenu), !has_override));
             let font_family_menu = Menu::new(rect, ViewId::FontFamilyMenu, MenuKind::DropDown, entries, context);
             rq.add(RenderData::new(font_family_menu.id(), *font_family_menu.rect(), UpdateMode::Gui));
             self.children.push(Box::new(font_family_menu) as Box<dyn View>);
@@ -2468,16 +2472,20 @@ impl Reader {
                                 .unwrap_or(context.settings.reader.font_size);
             let min_font_size = context.settings.reader.font_size / 2.0;
             let max_font_size = 3.0 * context.settings.reader.font_size / 2.0;
-            let entries = (0..=20).filter_map(|v| {
+            let has_override = self.info.reader.as_ref().and_then(|r| r.font_size).is_some();
+            let mut entries: Vec<EntryKind> = (0..=20).filter_map(|v| {
                 let fs = font_size - 1.0 + v as f32 / 10.0;
                 if fs >= min_font_size && fs <= max_font_size {
                     Some(EntryKind::RadioButton(format!("{:.1}", fs),
                                                 EntryId::SetFontSize(v),
-                                                (fs - font_size).abs() < 0.05))
+                                                has_override && (fs - font_size).abs() < 0.05))
                 } else {
                     None
                 }
             }).collect();
+            entries.push(EntryKind::Separator);
+            entries.push(EntryKind::RadioButton(format!("Use default ({:.1})", context.settings.reader.font_size),
+                                                EntryId::UseReaderDefault(ViewId::FontSizeMenu), !has_override));
             let font_size_menu = Menu::new(rect, ViewId::FontSizeMenu, MenuKind::Contextual, entries, context);
             rq.add(RenderData::new(font_size_menu.id(), *font_size_menu.rect(), UpdateMode::Gui));
             self.children.push(Box::new(font_size_menu) as Box<dyn View>);
@@ -2500,11 +2508,15 @@ impl Reader {
             let text_align = self.info.reader.as_ref().and_then(|r| r.text_align)
                                 .unwrap_or(context.settings.reader.text_align);
             let choices = [TextAlign::Justify, TextAlign::Left, TextAlign::Right, TextAlign::Center];
-            let entries = choices.iter().map(|v| {
+            let has_override = self.info.reader.as_ref().and_then(|r| r.text_align).is_some();
+            let mut entries: Vec<EntryKind> = choices.iter().map(|v| {
                 EntryKind::RadioButton(v.to_string(),
                                        EntryId::SetTextAlign(*v),
-                                       text_align == *v)
+                                       has_override && text_align == *v)
             }).collect();
+            entries.push(EntryKind::Separator);
+            entries.push(EntryKind::RadioButton(format!("Use default ({})", context.settings.reader.text_align),
+                                                EntryId::UseReaderDefault(ViewId::TextAlignMenu), !has_override));
             let text_align_menu = Menu::new(rect, ViewId::TextAlignMenu, MenuKind::Contextual, entries, context);
             rq.add(RenderData::new(text_align_menu.id(), *text_align_menu.rect(), UpdateMode::Gui));
             self.children.push(Box::new(text_align_menu) as Box<dyn View>);
@@ -2517,7 +2529,11 @@ impl Reader {
             self.children.remove(index);
         } else {
             let weight = self.info.reader.as_ref().and_then(|r| r.font_weight).unwrap_or(context.settings.reader.font_weight);
-            let entries = (-6..=6).map(|v| EntryKind::RadioButton(format!("{:+.1}", v as f32 / 2.0), EntryId::SetFontWeight(v), (weight - v as f32 / 2.0).abs() < 0.01)).collect();
+            let has_override = self.info.reader.as_ref().and_then(|r| r.font_weight).is_some();
+            let mut entries: Vec<EntryKind> = (-6..=6).map(|v| EntryKind::RadioButton(format!("{:+.1}", v as f32 / 2.0), EntryId::SetFontWeight(v), has_override && (weight - v as f32 / 2.0).abs() < 0.01)).collect();
+            entries.push(EntryKind::Separator);
+            entries.push(EntryKind::RadioButton(format!("Use default ({:+.1})", context.settings.reader.font_weight),
+                                                EntryId::UseReaderDefault(ViewId::FontWeightMenu), !has_override));
             let menu = Menu::new(rect, ViewId::FontWeightMenu, MenuKind::DropDown, entries, context);
             rq.add(RenderData::new(menu.id(), *menu.rect(), UpdateMode::Gui));
             self.children.push(Box::new(menu));
@@ -2554,12 +2570,16 @@ impl Reader {
             // line heights go from 1.0 - 2.5
             // capped at 25 choices in case user chose a very fine line_height_gradient
             let cnt = ((1.5 / lh_gradient) as i32).min(25);
-            let entries = (0..=cnt).map(|x| {
+            let has_override = self.info.reader.as_ref().and_then(|r| r.line_height).is_some();
+            let mut entries: Vec<EntryKind> = (0..=cnt).map(|x| {
                 let lh = 1.0 + x as f32 * lh_gradient;
                 EntryKind::RadioButton(format!("{:.3}", lh),
                                        EntryId::SetLineHeight(x),
-                                       (lh - line_height).abs() < epsilon)
+                                       has_override && (lh - line_height).abs() < epsilon)
             }).collect();
+            entries.push(EntryKind::Separator);
+            entries.push(EntryKind::RadioButton(format!("Use default ({:.3})", context.settings.reader.line_height),
+                                                EntryId::UseReaderDefault(ViewId::LineHeightMenu), !has_override));
             let line_height_menu = Menu::new(rect, ViewId::LineHeightMenu, MenuKind::DropDown, entries, context);
             rq.add(RenderData::new(line_height_menu.id(), *line_height_menu.rect(), UpdateMode::Gui));
             self.children.push(Box::new(line_height_menu) as Box<dyn View>);
@@ -2780,11 +2800,16 @@ impl Reader {
                                    .unwrap_or_else(|| if reflowable { context.settings.reader.margin_width } else { 0 });
             let min_margin_width = context.settings.reader.min_margin_width;
             let max_margin_width = context.settings.reader.max_margin_width;
-            let entries = (min_margin_width..=max_margin_width).map(|mw|
+            let has_override = self.info.reader.as_ref().and_then(|r| if reflowable { r.margin_width } else { r.screen_margin_width }).is_some();
+            let mut entries: Vec<EntryKind> = (min_margin_width..=max_margin_width).map(|mw|
                 EntryKind::RadioButton(format!("{}", mw),
                                        EntryId::SetMarginWidth(mw),
-                                       mw == margin_width)
+                                       has_override && mw == margin_width)
             ).collect();
+            let default_width = if reflowable { context.settings.reader.margin_width } else { 0 };
+            entries.push(EntryKind::Separator);
+            entries.push(EntryKind::RadioButton(format!("Use default ({})", default_width),
+                                                EntryId::UseReaderDefault(ViewId::MarginWidthMenu), !has_override));
             let margin_width_menu = Menu::new(rect, ViewId::MarginWidthMenu, MenuKind::DropDown, entries, context);
             rq.add(RenderData::new(margin_width_menu.id(), *margin_width_menu.rect(), UpdateMode::Gui));
             self.children.push(Box::new(margin_width_menu) as Box<dyn View>);
@@ -2930,6 +2955,47 @@ impl Reader {
         self.update(Some(UpdateMode::Partial), hub, rq, context);
         self.update_tool_bar(rq, context);
         self.update_bottom_bar(rq);
+    }
+
+    fn use_reader_default(&mut self, setting: ViewId, hub: &Hub, rq: &mut RenderQueue, context: &mut Context) {
+        if Arc::strong_count(&self.doc) > 1 || self.info.reader.is_none() {
+            return;
+        }
+
+        let defaults = &context.settings.reader;
+        match setting {
+            ViewId::FontFamilyMenu => {
+                let value = defaults.font_family.clone();
+                self.set_font_family(&value, true, hub, rq, context);
+                self.info.reader.as_mut().unwrap().font_family = None;
+            },
+            ViewId::FontSizeMenu => {
+                self.set_font_size(defaults.font_size, true, hub, rq, context);
+                self.info.reader.as_mut().unwrap().font_size = None;
+            },
+            ViewId::FontWeightMenu => {
+                self.set_font_weight(defaults.font_weight, true, hub, rq, context);
+                self.info.reader.as_mut().unwrap().font_weight = None;
+            },
+            ViewId::LineHeightMenu => {
+                self.set_line_height(defaults.line_height, true, hub, rq, context);
+                self.info.reader.as_mut().unwrap().line_height = None;
+            },
+            ViewId::MarginWidthMenu => {
+                let width = if self.reflowable { defaults.margin_width } else { 0 };
+                self.set_margin_width(width, true, hub, rq, context);
+                if self.reflowable {
+                    self.info.reader.as_mut().unwrap().margin_width = None;
+                } else {
+                    self.info.reader.as_mut().unwrap().screen_margin_width = None;
+                }
+            },
+            ViewId::TextAlignMenu => {
+                self.set_text_align(defaults.text_align, true, hub, rq, context);
+                self.info.reader.as_mut().unwrap().text_align = None;
+            },
+            _ => unreachable!("unsupported reader default"),
+        }
     }
 
     fn set_default(&mut self, prop: &ThemeProp, hub: &Hub, context: &mut Context) {
@@ -3836,7 +3902,7 @@ impl Reader {
     fn update_clock(&self, fb: &mut dyn Framebuffer, fonts: &mut Fonts) -> i32 {
         let pb = &self.progress_bar;
         let dpi = CURRENT_DEVICE.dpi;
-        let font = font_from_style(fonts, &SMALL_STYLE, dpi);
+        let font = font_from_style(fonts, &NORMAL_STYLE, dpi);
         let margin = scale_by_dpi(pb.horz_margin as f32, dpi) as i32;
         let y_margin = scale_by_dpi(pb.vert_margin as f32, dpi) as i32;
         let x = self.rect.min.x as i32 + margin;
@@ -5447,6 +5513,10 @@ impl View for Reader {
                 self.set_font_family(font_family, true, hub, rq, context);
                 true
             },
+            Event::Select(EntryId::UseReaderDefault(setting)) => {
+                self.use_reader_default(setting, hub, rq, context);
+                true
+            },
             Event::Select(EntryId::SetTextAlign(text_align)) => {
                 self.set_text_align(text_align, true, hub, rq, context);
                 true
@@ -5727,12 +5797,13 @@ impl View for Reader {
                 x += clock_space;
                 bar_width -= clock_space;
             }
-            let font = font_from_style(fonts, &SMALL_STYLE, dpi);
+            let font = font_from_style(fonts, &NORMAL_STYLE, dpi);
             let label_width = font.x_heights.0 as i32 * 7;
             bar_width -= label_width + gap;
             let page_size = x + self.current_page as i32 * bar_width / self.pages_count as i32;
+            let bar_top = y - (font.x_heights.0 as i32 + bar_height) / 2;
             fb.draw_rounded_rectangle_with_border(
-                    &rect![pt!(x, y - bar_height), pt!(x + bar_width, y)],
+                    &rect![pt!(x, bar_top), pt!(x + bar_width, bar_top + bar_height)],
                     &CornerSpec::Uniform(bar_height / 2),
                     &BorderSpec { thickness: 0, color: GRAY10 },
                     &|x, _| if x < page_size { GRAY03 } else { GRAY10 });

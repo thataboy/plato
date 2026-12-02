@@ -9,8 +9,8 @@ use crate::gesture::GestureEvent;
 use crate::metadata::{Info, Status};
 use crate::settings::FirstColumn;
 use crate::unit::scale_by_dpi;
-use crate::document::{HumanSize, Location, Document};
-use crate::document::pdf::PdfOpener;
+use crate::document::HumanSize;
+use super::preview;
 use crate::font::{Fonts, font_from_style};
 use crate::geom::{Rectangle, CornerSpec, BorderSpec, halves};
 use crate::context::Context;
@@ -29,6 +29,7 @@ pub struct Book {
     first_column: FirstColumn,
     cover_view: bool,
     cover_image_gamma: f32,
+    cover_image_cache_size: usize,
     preview_path: Option<PathBuf>,
     active: bool,
 }
@@ -36,7 +37,7 @@ pub struct Book {
 impl Book {
     pub fn new(rect: Rectangle, info: Info, index: usize,
                first_column: FirstColumn, cover_view: bool, preview_path: Option<PathBuf>,
-               cover_image_gamma: f32) -> Book {
+               cover_image_gamma: f32, cover_image_cache_size: usize) -> Book {
         Book {
             id: ID_FEEDER.next(),
             rect,
@@ -46,6 +47,7 @@ impl Book {
             first_column,
             cover_view,
             cover_image_gamma,
+            cover_image_cache_size,
             preview_path,
             active: false,
         }
@@ -99,6 +101,10 @@ impl View for Book {
 
         fb.draw_rectangle(&self.rect, scheme[0]);
 
+        // Dithering/thresholding depends on polarity and pixel position. Keep
+        // the existing post-draw inversion for those display transforms.
+        let invert_after_draw = fb.inverted() && (fb.dithered() || fb.monochrome());
+        let inverted_preview = fb.inverted() && !invert_after_draw;
         let file_info = &self.info.file;
 
         let (title, author) = if self.first_column == FirstColumn::TitleAndAuthor {
@@ -126,33 +132,15 @@ impl View for Book {
 
             if let Some(preview_path) = self.preview_path.as_ref() {
                 let cover_width = 3 * cover_height / 4;
-                if preview_path.exists() {
-                    if let Some((mut pixmap, _)) = PdfOpener::new().and_then(|opener| {
-                        opener.open(preview_path)
-                    }).and_then(|mut doc| {
-                        doc.dims(0).and_then(|dims| {
-                            let scale = (cover_width as f32 / dims.0).min(cover_height as f32 / dims.1);
-                            doc.pixmap(Location::Exact(0), scale, CURRENT_DEVICE.color_samples())
-                        })
-                    }) {
-                        let dx = (self.rect.width() as i32 - pixmap.width as i32) / 2;
-                        let dy = (cover_height - pixmap.height as i32) / 2;
-                        let pt = pt!(self.rect.min.x + dx,
-                                     self.rect.min.y + dy + x_height / 2);
-                        let gamma = self.cover_image_gamma;
-                        if gamma.is_finite() && gamma > 0.0 && gamma != 1.0 {
-                            let tones: [u8; 256] = std::array::from_fn(|value| {
-                                (255.0 * (value as f32 / 255.0).powf(gamma)).round() as u8
-                            });
-                            for sample in pixmap.data_mut() {
-                                *sample = tones[*sample as usize];
-                            }
-                        }
-                        fb.draw_pixmap(&pixmap, pt);
-                        if fb.inverted() {
-                            let rect = pixmap.rect() + pt;
-                            fb.invert_region(&rect);
-                        }
+                if let Some(pixmap) = preview::load(preview_path, cover_width, cover_height,
+                    CURRENT_DEVICE.color_samples(), self.cover_image_gamma, inverted_preview, self.cover_image_cache_size) {
+                    let dx = (self.rect.width() as i32 - pixmap.width as i32) / 2;
+                    let dy = (cover_height - pixmap.height as i32) / 2;
+                    let pt = pt!(self.rect.min.x + dx,
+                                 self.rect.min.y + dy + x_height / 2);
+                    fb.draw_pixmap(&pixmap, pt);
+                    if invert_after_draw {
+                        fb.invert_region(&(pixmap.rect() + pt));
                     }
                 }
             }
@@ -288,24 +276,15 @@ impl View for Book {
         if let Some(preview_path) = self.preview_path.as_ref() {
             let th = self.rect.height() as i32 - x_height;
             let tw = 3 * th / 4;
-            if preview_path.exists() {
-                if let Some((pixmap, _)) = PdfOpener::new().and_then(|opener| {
-                    opener.open(preview_path)
-                }).and_then(|mut doc| {
-                    doc.dims(0).and_then(|dims| {
-                        let scale = (tw as f32 / dims.0).min(th as f32 / dims.1);
-                        doc.pixmap(Location::Exact(0), scale, CURRENT_DEVICE.color_samples())
-                    })
-                }) {
-                    let dx = (tw - pixmap.width as i32) / 2;
-                    let dy = (th - pixmap.height as i32) / 2;
-                    let pt = pt!(self.rect.min.x + padding + dx,
-                                 self.rect.min.y + x_height / 2 + dy);
-                    fb.draw_pixmap(&pixmap, pt);
-                    if fb.inverted() {
-                        let rect = pixmap.rect() + pt;
-                        fb.invert_region(&rect);
-                    }
+            if let Some(pixmap) = preview::load(preview_path, tw, th,
+                CURRENT_DEVICE.color_samples(), 1.0, inverted_preview, self.cover_image_cache_size) {
+                let dx = (tw - pixmap.width as i32) / 2;
+                let dy = (th - pixmap.height as i32) / 2;
+                let pt = pt!(self.rect.min.x + padding + dx,
+                             self.rect.min.y + x_height / 2 + dy);
+                fb.draw_pixmap(&pixmap, pt);
+                if invert_after_draw {
+                    fb.invert_region(&(pixmap.rect() + pt));
                 }
             }
 

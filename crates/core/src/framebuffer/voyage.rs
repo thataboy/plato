@@ -301,6 +301,10 @@ impl Framebuffer for VoyageFramebuffer {
         }
     }
 
+    fn draw_pixmap(&mut self, pixmap: &Pixmap, pt: Point) {
+        self.draw_framed_pixmap(pixmap, &pixmap.rect(), pt);
+    }
+
     fn draw_framed_pixmap(&mut self, pixmap: &Pixmap, rect: &Rectangle, pt: Point) {
         let offset = pt - rect.min;
         let Some(source) = rect.intersection(&pixmap.rect())

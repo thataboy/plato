@@ -5,6 +5,7 @@ mod directories_bar;
 mod directory;
 mod shelf;
 mod book;
+mod preview;
 mod bottom_bar;
 
 use std::fs;

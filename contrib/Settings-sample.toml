@@ -30,6 +30,8 @@ auto-power-off = 3.0
 resume-reading = true
 # Gamma in cover view. 1.0 is neutral. Higher values darken midtones.
 cover-image-gamma = 1.2
+# In-memory cover preview cache in MiB (0 disables it; values above 32 use 32).
+cover-image-cache-size = 12
 time-format = "%H:%M"
 date-format = "%A, %B %-d, %Y"
 # Appends the tapped external URLs to this file.

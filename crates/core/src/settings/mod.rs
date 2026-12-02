@@ -111,6 +111,7 @@ pub struct LastBook {
 #[serde(default, rename_all = "kebab-case")]
 pub struct Settings {
     pub cover_image_gamma: f32,
+    pub cover_image_cache_size: usize,
     pub resume_reading: bool,
     pub resume_in_book: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -622,6 +623,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             cover_image_gamma: 1.2,
+            cover_image_cache_size: 12,
             resume_reading: true,
             resume_in_book: false,
             last_book: None,
@@ -740,6 +742,23 @@ impl Default for Settings {
                     css: "font-family:serif; text-align:%textalign%; font-size:%fontsize%; line-height:%lineheight%;".to_string(),
                 },
             ],
+        }
+    }
+}
+
+#[cfg(test)]
+mod cover_cache_tests {
+    use super::Settings;
+
+    #[test]
+    fn cache_size_defaults_and_round_trips() {
+        let defaults: Settings = toml::from_str("").unwrap();
+        assert_eq!(defaults.cover_image_cache_size, 12);
+        for size in [0, 4, 32] {
+            let settings: Settings = toml::from_str(&format!("cover-image-cache-size = {size}")).unwrap();
+            assert_eq!(settings.cover_image_cache_size, size);
+            let saved = toml::to_string(&settings).unwrap();
+            assert_eq!(toml::from_str::<Settings>(&saved).unwrap().cover_image_cache_size, size);
         }
     }
 }

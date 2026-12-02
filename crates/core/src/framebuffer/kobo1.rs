@@ -170,6 +170,10 @@ impl Framebuffer for KoboFramebuffer1 {
         }
     }
 
+    fn draw_pixmap(&mut self, pixmap: &Pixmap, pt: Point) {
+        self.draw_framed_pixmap(pixmap, &pixmap.rect(), pt);
+    }
+
     fn draw_framed_pixmap(&mut self, pixmap: &Pixmap, rect: &Rectangle, pt: Point) {
         let offset = pt - rect.min;
         let Some(source) = rect.intersection(&pixmap.rect())
@@ -196,6 +200,17 @@ impl Framebuffer for KoboFramebuffer1 {
     }
 
     fn invert_region(&mut self, rect: &Rectangle) {
+        let Some(rect) = rect.intersection(&self.rect()) else {
+            return;
+        };
+        if let Some(rows) = self.gray_rows(rect) {
+            for row in rows {
+                for pixel in row {
+                    *pixel = !*pixel;
+                }
+            }
+            return;
+        }
         for y in rect.min.y..rect.max.y {
             for x in rect.min.x..rect.max.x {
                 let rgb = (self.get_pixel_rgb)(self, x as u32, y as u32);

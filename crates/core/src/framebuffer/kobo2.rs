@@ -9,9 +9,9 @@ use std::os::unix::io::AsRawFd;
 use std::ops::Drop;
 use anyhow::{Error, Context};
 use crate::color::Color;
-use crate::geom::Rectangle;
+use crate::geom::{Point, Rectangle};
 use crate::device::CURRENT_DEVICE;
-use super::{UpdateMode, Framebuffer};
+use super::{UpdateMode, Framebuffer, Pixmap};
 use super::linuxfb_sys::*;
 use super::ion_sys::*;
 use super::sunxi_sys::*;
@@ -254,7 +254,61 @@ impl Framebuffer for KoboFramebuffer2 {
         self.set_pixel(x, y, c);
     }
 
+    fn draw_pixmap(&mut self, pixmap: &Pixmap, pt: Point) {
+        let Some(dest) = (pixmap.rect() + pt).intersection(&self.rect()) else {
+            return;
+        };
+        if pixmap.samples == 1 && !self.dithered {
+            let stride = self.fix_info.line_length as usize;
+            let width = dest.width() as usize;
+            let source_x = (dest.min.x - pt.x) as usize;
+            let source_y = (dest.min.y - pt.y) as usize;
+            let left = dest.min.x as usize;
+            let top = dest.min.y as usize;
+            let bottom = dest.max.y as usize;
+            if left + width <= stride && bottom * stride <= self.frame_size {
+                let frame = unsafe { slice::from_raw_parts_mut(self.frame.cast::<u8>(), self.frame_size) };
+                for y in 0..dest.height() as usize {
+                    let src = (source_y + y) * pixmap.width as usize + source_x;
+                    let dst = (top + y) * stride + left;
+                    let source = &pixmap.data()[src..src + width];
+                    let row = &mut frame[dst..dst + width];
+                    if self.inverted {
+                        for (pixel, &gray) in row.iter_mut().zip(source) {
+                            *pixel = !gray;
+                        }
+                    } else {
+                        row.copy_from_slice(source);
+                    }
+                }
+                return;
+            }
+        }
+        for y in dest.min.y..dest.max.y {
+            for x in dest.min.x..dest.max.x {
+                self.set_pixel(x as u32, y as u32,
+                               pixmap.get_pixel((x - pt.x) as u32, (y - pt.y) as u32));
+            }
+        }
+    }
+
     fn invert_region(&mut self, rect: &Rectangle) {
+        let Some(rect) = rect.intersection(&self.rect()) else {
+            return;
+        };
+        let stride = self.fix_info.line_length as usize;
+        let left = rect.min.x as usize;
+        let right = rect.max.x as usize;
+        let bottom = rect.max.y as usize;
+        if right <= stride && bottom * stride <= self.frame_size {
+            let frame = unsafe { slice::from_raw_parts_mut(self.frame.cast::<u8>(), self.frame_size) };
+            for y in rect.min.y as usize..bottom {
+                for pixel in &mut frame[y * stride + left..y * stride + right] {
+                    *pixel = !*pixel;
+                }
+            }
+            return;
+        }
         for y in rect.min.y..rect.max.y {
             for x in rect.min.x..rect.max.x {
                 let mut color = self.get_pixel(x as u32, y as u32);

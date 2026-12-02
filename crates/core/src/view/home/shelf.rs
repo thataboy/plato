@@ -147,7 +147,8 @@ impl Shelf {
                                      self.first_column,
                                      true,
                                      preview_path,
-                                     context.settings.cover_image_gamma);
+                                     context.settings.cover_image_gamma,
+                                     context.settings.cover_image_cache_size);
                 self.children.push(Box::new(book) as Box<dyn View>);
             }
         } else {
@@ -167,7 +168,8 @@ impl Shelf {
                                      self.first_column,
                                      false,
                                      preview_path,
-                                     1.0);
+                                     1.0,
+                                     context.settings.cover_image_cache_size);
                 self.children.push(Box::new(book) as Box<dyn View>);
 
                 y_pos += book_heights[index];
