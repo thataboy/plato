@@ -1,6 +1,6 @@
 # reader-kobo on the Kobo Libra Colour: feasibility study
 
-Status: study accepted; phase 1 and docs done, follow-ups in "Handoff". Date: 2026-12-02.
+Status: study accepted; phase 1, colour decision and docs done, follow-ups in "Handoff". Date: 2026-12-02.
 
 Goal: run reader-kobo (this Plato fork, synced with reader-hub) on Gabriel's new Kobo Libra Colour,
 next to the Libra H₂O it already runs on.
@@ -55,6 +55,14 @@ The framebuffer picks the colour waveforms (GCC16/GLRC16) only when `mark >= 12`
 is off on the home screen. So by default, Readeck EPUBs, PDFs and the home thumbnails are rendered in
 colour into the framebuffer but refreshed with greyscale waveforms. How that looks on Kaleido is
 unknown: to see in phase 1. Adding `epub`/`pdf` to `dithered-kinds` is a settings-only experiment.
+
+Seen on the device (change 4, 2026-12-02): without the colour waveforms, Kaleido still shows
+colour, in books and on the home screen. On mark ≥ 7, `set_dithered` does no software dithering
+(`framebuffer/kobo1.rs:486`); on the Colour, « dithered » picks the colour waveforms, turns each
+page turn into a full update (GLRC16 instead of partial GLR16, `kobo1.rs:230`) and asks the HWTCON
+driver for Y8→Y4 dithering (`kobo1.rs:300-310`). Page turns were slower, likely from the full
+update. `dithered-kinds` only applies to a document never opened: then each document keeps its own
+« Apply Dithering » state in its metadata (`app.rs:1158-1171`, `reader/mod.rs:3540`).
 
 ## What upstream supports
 
@@ -205,18 +213,18 @@ Done:
   `215.` = −41 dBm = `wpa_cli` RSSI, so 69 on the 0..70 scale; Gabriel saw the maximum of bars.
   Not checked: the wake-up path (only one Wi-Fi start since install), a side-by-side count with
   Nickel's bars. Look at the next `info.log` that has a `SwitchOn: wake-up`.
-- Change 5, docs (this PR): README « Devices » section and install step 1 `ExcludeSyncFolders`
+- Change 4, colour trial: Gabriel compared a Readeck article with and without « Apply Dithering »:
+  slightly better colour on some images, not very visible overall, slower page turns. Decision:
+  keep the code default (`cbz`, `png`, `jpg`, `jpeg`); the Colour's `Settings.toml` went back to it
+  (2026-12-02, backup `Settings.toml.before-dithered-kinds` in the backup folder above). Documents
+  opened during the trial keep « Apply Dithering » until it is unchecked in each (asked of Gabriel).
+  The home thumbnails already show colour, nothing to change. Not looked at: the QR overlay. PDF:
+  not of interest for now.
+- Change 5, docs (#42): README « Devices » section and install step 1 `ExcludeSyncFolders`
   (before copying, so Nickel never indexes the icons), first-slice spec constraints.
 
 Open:
-1. **Change 4, colour trial**: the Colour's `Settings.toml` already has `epub` and `pdf` in
-   `dithered-kinds`, so EPUB/PDF use the colour waveforms. Ask Gabriel to compare a Readeck
-   article with images and a PDF against `cbz`/images (toggle with the bottom-right gesture,
-   `toggle-dithered`): colour rendering, ghosting, text sharpness, page-turn speed. Then decide the
-   default for `dithered-kinds` on colour devices, and whether the home screen thumbnails should be
-   dithered. Greys stay the default for reader-kobo's own UI (decision 2).
-   Revisit the README once `dithered-kinds` is decided.
-2. Later: offer the sleep guard upstream (decision 6), after a few weeks on the Colour.
+1. Later: offer the sleep guard upstream (decision 6), after a few weeks on the Colour.
 
 Rules that still hold: identify the Colour by model 390 in `.kobo/version` before any write (the
 H₂O, model 384, is often mounted too and must not be touched, and another session tidies it);
@@ -227,7 +235,7 @@ libs).
 Not to redo: the hardware study, the firmware check (4.46), the reader-hub token
 (`~/.config/reader-hub/libra-colour.token`), the NickelMenu install (v0.6.0), the signal diagnosis.
 
-Worktree: `.claude/worktrees/kobo-colour-2` (branch `libra-colour-docs` for change 5).
+Worktree: `.claude/worktrees/kobo-colour-2` (branch `libra-colour-dithering-decision` for change 4).
 
 ## Decisions (Gabriel, 2026-12-02)
 

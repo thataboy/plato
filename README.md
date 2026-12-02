@@ -18,9 +18,10 @@ All reader-hub code lives in `crates/core/src/reader_hub/` (domain and adapters)
 One binary for both devices, each with its own reader-hub device token:
 
 - *Libra H₂O* (model 384, firmware 4.38).
-- *Libra Colour* (model 390, firmware 4.46; stay on 4.x, NickelMenu does not support 5.x or the 6.0 beta). Its MediaTek chip changes two things:
-  - The device does not go to sleep while plugged in (wall or computer), whether the power button, the cover or the idle timer asks: on MediaTek, sleeping while charging can hang the kernel. The sleep screen shows and the light and Wi-Fi go off, but the actual suspend is retried every 15 s while plugged in.
-  - The Wi-Fi level comes from the driver's dBm (the quality column of `/proc/net/wireless` is always 0 with `wlan_drv_gen4m`).
+- *Libra Colour* (model 390, firmware 4.46; stay on 4.x, NickelMenu does not support 5.x or the 6.0 beta):
+  - MediaTek: the device does not go to sleep while plugged in (wall or computer), whether the power button, the cover or the idle timer asks: sleeping while charging can hang the kernel. The sleep screen shows and the light and Wi-Fi go off, but the actual suspend is retried every 15 s while plugged in.
+  - MediaTek: the Wi-Fi level comes from the driver's dBm (the quality column of `/proc/net/wireless` is always 0 with `wlan_drv_gen4m`).
+  - Kaleido screen: books, images and covers show in colour with the default settings. « Apply Dithering » (per document; `dithered-kinds` sets it for documents never opened) switches to the colour waveforms and the driver's dithering: slightly richer colour on some images, slower page turns.
 
 ### Installation (reader-kobo)
 
