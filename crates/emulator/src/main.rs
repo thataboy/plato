@@ -9,6 +9,7 @@ use std::path::Path;
 use std::os::unix::process::CommandExt;
 use std::time::{Duration, Instant};
 use plato_core::wifi::{Action, Radio, WifiManager};
+use plato_core::wifi_events::{self, RadioWatch};
 use plato_core::anyhow::{Error, Context as ResultExt};
 use plato_core::chrono::Local;
 use sdl2::event::Event as SdlEvent;
@@ -57,8 +58,6 @@ use plato_core::view::wikipedia::Wiki;
 pub const APP_NAME: &str = "Plato";
 const DEFAULT_ROTATION: i8 = 1;
 
-const WIFI_POLL_INTERVAL: Duration = Duration::from_secs(3);
-
 /// Also the action to carry out for the Wi-Fi manager's start.
 pub fn build_context(fb: Box<dyn Framebuffer>) -> Result<(Context, Option<Action>), Error> {
     let mut settings = load_toml::<Settings, _>(SETTINGS_PATH)?;
@@ -79,17 +78,13 @@ pub fn build_context(fb: Box<dyn Framebuffer>) -> Result<(Context, Option<Action
 /// Simulates the radio: switched on, it connects 2 s later.
 fn apply_wifi(action: Option<Action>, reason: &str, context: &mut Context, hub: &mpsc::Sender<Event>) {
     let Some(action) = action else { return };
-    eprintln!("wifi: {} {action:?}: {reason}", Local::now().format("%Y-%m-%d %H:%M:%S"));
-    match action {
-        Action::SwitchOn => {
-            let hub = hub.clone();
-            thread::spawn(move || {
-                thread::sleep(Duration::from_secs(2));
-                hub.send(Event::Device(DeviceEvent::NetUp)).ok();
-            });
-        },
-        Action::SwitchOff => context.online = false,
-        Action::Scan => (),
+    wifi_events::announce(action, reason, context);
+    if action == Action::SwitchOn {
+        let hub = hub.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(2));
+            hub.send(Event::Device(DeviceEvent::NetUp)).ok();
+        });
     }
 }
 
@@ -298,14 +293,8 @@ fn main() -> Result<(), Error> {
         }
     });
 
-    let tx4 = tx.clone();
-    thread::spawn(move || {
-        while tx4.send(Event::WifiPoll).is_ok() {
-            thread::sleep(WIFI_POLL_INTERVAL);
-        }
-    });
     apply_wifi(wifi_action, "start", &mut context, &tx);
-    let mut radio = context.wifi.radio();
+    let mut radio_watch = RadioWatch::new(context.wifi.radio(), tx.clone());
 
     let mut history: Vec<Box<dyn View>> = Vec::new();
     let mut rq = RenderQueue::new();
@@ -439,8 +428,7 @@ fn main() -> Result<(), Error> {
             }
         }
 
-        if context.wifi.radio() != radio {
-            radio = context.wifi.radio();
+        if radio_watch.changed(context.wifi.radio()) {
             tx.send(Event::WifiChanged).ok();
         }
 
@@ -630,9 +618,7 @@ fn main() -> Result<(), Error> {
                     if context.wifi.radio() == Radio::Off || context.online {
                         continue;
                     }
-                    if !matches!(context.wifi.radio(), Radio::Connected(_)) {
-                        context.wifi.observe(Radio::Connected(None), Instant::now());
-                    }
+                    wifi_events::net_up(&mut context);
                     context.online = true;
                     plato_core::reader_hub::ui::net_up(&context);
                     if !view.is::<Home>() {
@@ -643,26 +629,11 @@ fn main() -> Result<(), Error> {
                     }
                     handle_event(view.as_mut(), &evt, &tx, &mut bus, &mut rq, &mut context);
                 },
-                Event::RequestNetwork(use_) => {
-                    let now = Instant::now();
-                    if let Ok(action) = context.wifi.request(use_, now) {
-                        apply_wifi(action, &format!("{use_:?} use"), &mut context, &tx);
-                        context.wifi.release(now);
-                    }
-                },
-                Event::WifiPoll => {
-                    let action = context.wifi.tick(Instant::now());
-                    apply_wifi(action, "idle", &mut context, &tx);
-                },
-                Event::Select(EntryId::SetWifiMode(mode)) => {
-                    context.settings.wifi = mode;
-                    let action = context.wifi.set_mode(mode, Instant::now());
-                    apply_wifi(action, "setting", &mut context, &tx);
-                    plato_core::reader_hub::ui::mode_changed(&context);
-                },
-                Event::ReaderHub(plato_core::reader_hub::worker::Notice::WantWifi { on, manual }) => {
-                    let action = plato_core::reader_hub::ui::want_wifi(&mut context, on, manual);
-                    apply_wifi(action, if manual { "manual sync" } else { "auto sync" }, &mut context, &tx);
+                Event::RequestNetwork(..) | Event::WifiPoll | Event::Select(EntryId::SetWifiMode(..)) |
+                Event::ReaderHub(plato_core::reader_hub::worker::Notice::WantWifi { .. }) => {
+                    // The simulated radio has nothing to read.
+                    let (action, reason) = wifi_events::handle(&evt, &mut context, &tx, || None);
+                    apply_wifi(action, reason, &mut context, &tx);
                 },
                 Event::ReaderHub(..) |
                 Event::CheckFetcher(..) |
