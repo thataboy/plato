@@ -90,6 +90,8 @@ wifi-idle-off = 3.0       # minutes sans usage du réseau avant d'éteindre une 
 - Une radio allumée à la demande s'éteint après `wifi-idle-off` minutes sans usage du réseau (dernier
   début ou fin d'usage par la synchro, Wikipédia, la traduction), et à la mise en veille. Elle n'est
   pas rallumée au réveil.
+- Choisir « Éteint » éteint la radio tout de suite, ou dès la fin des usages en cours s'il y en a,
+  sans attendre `wifi-idle-off`.
 
 ### Le gestionnaire Wi‑Fi
 
@@ -180,6 +182,8 @@ rafraîchissement se fait aux changements d'état, pas en continu.
     n'allument jamais la radio) ;
   - un redémarrage de Plato (la pause n'est pas enregistrée).
 - Les autres échecs (serveur injoignable, jeton refusé) ne mettent pas en pause.
+- La mise en veille interrompt l'attente de la radio sans mettre en pause ; rien n'est relancé au
+  réveil, la prochaine synchro automatique part normalement.
 - Pas de minuteur de reprise.
 
 ### Ligne d'état et menu de la ligne d'état
@@ -194,6 +198,7 @@ La ligne d'état (moitié gauche de la barre du bas, environ 25 caractères) :
 | Pause | `En pause · 3 en attente` |
 | Synchro auto en `"off"` sans réseau | `Wi-Fi éteint · 3 en attente` |
 | Hors ligne après une synchro manuelle en `"off"` | `Hors ligne · 3 en attente` |
+| Mise en veille pendant l'attente de la radio | `Interrompue · 3 en attente` |
 | Autres | inchangés (`Synchronisé à 19 h 26`, `Serveur injoignable`, `Jeton refusé`, …) |
 
 - Le compteur est mis à jour toutes les 2 s, jamais pendant le téléchargement, jamais après le statut

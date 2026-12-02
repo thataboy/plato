@@ -7,7 +7,8 @@ use std::sync::mpsc;
 use std::collections::VecDeque;
 use std::path::Path;
 use std::os::unix::process::CommandExt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use plato_core::wifi::{Action, Radio, WifiManager};
 use plato_core::anyhow::{Error, Context as ResultExt};
 use plato_core::chrono::Local;
 use sdl2::event::Event as SdlEvent;
@@ -57,8 +58,10 @@ pub const APP_NAME: &str = "Plato";
 const DEFAULT_ROTATION: i8 = 1;
 
 const CLOCK_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+const WIFI_POLL_INTERVAL: Duration = Duration::from_secs(3);
 
-pub fn build_context(fb: Box<dyn Framebuffer>) -> Result<Context, Error> {
+/// Also the action to carry out for the Wi-Fi manager's start.
+pub fn build_context(fb: Box<dyn Framebuffer>) -> Result<(Context, Option<Action>), Error> {
     let mut settings = load_toml::<Settings, _>(SETTINGS_PATH)?;
     plato_core::reader_hub::ui::declare_library(&mut settings);
     let library_settings = &settings.libraries[settings.selected_library];
@@ -69,8 +72,26 @@ pub fn build_context(fb: Box<dyn Framebuffer>) -> Result<Context, Error> {
     let lightsensor = Box::new(0u16) as Box<dyn LightSensor>;
     let fonts = Fonts::load()?;
 
-    Ok(Context::new(fb, None, library, settings,
-                    fonts, battery, frontlight, lightsensor))
+    let (wifi, action) = WifiManager::from_settings(&settings, Radio::Off, Instant::now());
+    Ok((Context::new(fb, None, library, settings,
+                     fonts, battery, frontlight, lightsensor, wifi), action))
+}
+
+/// Simulates the radio: switched on, it connects 2 s later.
+fn apply_wifi(action: Option<Action>, reason: &str, context: &mut Context, hub: &mpsc::Sender<Event>) {
+    let Some(action) = action else { return };
+    eprintln!("wifi: {} {action:?}: {reason}", Local::now().format("%Y-%m-%d %H:%M:%S"));
+    match action {
+        Action::SwitchOn => {
+            let hub = hub.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_secs(2));
+                hub.send(Event::Device(DeviceEvent::NetUp)).ok();
+            });
+        },
+        Action::SwitchOff => context.online = false,
+        Action::Scan => (),
+    }
 }
 
 #[inline]
@@ -248,7 +269,7 @@ fn main() -> Result<(), Error> {
     let mut fb = window.into_canvas().software().build().unwrap();
     fb.set_blend_mode(BlendMode::Blend);
 
-    let mut context = build_context(Box::new(FBCanvas(fb)))?;
+    let (mut context, wifi_action) = build_context(Box::new(FBCanvas(fb)))?;
 
     if context.settings.import.startup_trigger {
         context.batch_import();
@@ -277,6 +298,15 @@ fn main() -> Result<(), Error> {
             tx3.send(Event::ClockTick).ok();
         }
     });
+
+    let tx4 = tx.clone();
+    thread::spawn(move || {
+        while tx4.send(Event::WifiPoll).is_ok() {
+            thread::sleep(WIFI_POLL_INTERVAL);
+        }
+    });
+    apply_wifi(wifi_action, "start", &mut context, &tx);
+    let mut radio = context.wifi.radio();
 
     let mut history: Vec<Box<dyn View>> = Vec::new();
     let mut rq = RenderQueue::new();
@@ -411,6 +441,10 @@ fn main() -> Result<(), Error> {
         }
 
         while let Ok(evt) = rx.recv_timeout(Duration::from_millis(20)) {
+            if context.wifi.radio() != radio {
+                radio = context.wifi.radio();
+                tx.send(Event::WifiChanged).ok();
+            }
             match evt {
                 Event::Open(info) => {
                     let rotation = context.display.rotation;
@@ -591,29 +625,52 @@ fn main() -> Result<(), Error> {
                     let notif = Notification::new(msg, &tx, &mut rq, &mut context);
                     view.children_mut().push(Box::new(notif) as Box<dyn View>);
                 },
-                Event::Device(DeviceEvent::NetUp) |
+                Event::Device(DeviceEvent::NetUp) => {
+                    // Switched off before the simulated connection, or already connected.
+                    if context.wifi.radio() == Radio::Off || context.online {
+                        continue;
+                    }
+                    context.wifi.observe(Radio::Connected(None), Instant::now());
+                    context.online = true;
+                    plato_core::reader_hub::ui::net_up(&context);
+                    if !view.is::<Home>() {
+                        if let Some(home) = history.get_mut(0).filter(|view| view.is::<Home>()) {
+                            let (tx, _rx) = mpsc::channel();
+                            home.handle_event(&evt, &tx, &mut VecDeque::new(), &mut RenderQueue::new(), &mut context);
+                        }
+                    }
+                    handle_event(view.as_mut(), &evt, &tx, &mut bus, &mut rq, &mut context);
+                },
+                Event::RequestNetwork(use_) => {
+                    let now = Instant::now();
+                    if let Ok(action) = context.wifi.request(use_, now) {
+                        apply_wifi(action, &format!("{use_:?} use"), &mut context, &tx);
+                        context.wifi.release(now);
+                    }
+                },
+                Event::WifiPoll => {
+                    let action = context.wifi.tick(Instant::now());
+                    apply_wifi(action, "idle", &mut context, &tx);
+                },
+                Event::Select(EntryId::SetWifiMode(mode)) => {
+                    context.settings.wifi = mode;
+                    let action = context.wifi.set_mode(mode, Instant::now());
+                    apply_wifi(action, "setting", &mut context, &tx);
+                    plato_core::reader_hub::ui::mode_changed(&context);
+                },
+                Event::ReaderHub(plato_core::reader_hub::worker::Notice::WantWifi { on, manual }) => {
+                    let action = plato_core::reader_hub::ui::want_wifi(&mut context, on, manual);
+                    apply_wifi(action, if manual { "manual sync" } else { "auto sync" }, &mut context, &tx);
+                },
                 Event::ReaderHub(..) |
                 Event::CheckFetcher(..) |
                 Event::FetcherAddDocument(..) |
                 Event::FetcherRemoveDocument(..) |
+                Event::FetcherSetWifi(..) |
                 Event::FetcherSearch { .. } if !view.is::<Home>() => {
                     if let Some(home) = history.get_mut(0).filter(|view| view.is::<Home>()) {
                         let (tx, _rx) = mpsc::channel();
                         home.handle_event(&evt, &tx, &mut VecDeque::new(), &mut RenderQueue::new(), &mut context);
-                    }
-                },
-                Event::SetWifi(enable) => {
-                    if context.settings.wifi != enable {
-                        context.settings.wifi = enable;
-                        if enable {
-                            let tx2 = tx.clone();
-                            thread::spawn(move || {
-                                thread::sleep(Duration::from_secs(2));
-                                tx2.send(Event::Device(DeviceEvent::NetUp)).ok();
-                            });
-                        } else {
-                            context.online = false;
-                        }
                     }
                 },
                 Event::Device(DeviceEvent::RotateScreen(n)) => {

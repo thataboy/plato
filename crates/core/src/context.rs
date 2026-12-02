@@ -20,6 +20,7 @@ use crate::device::CURRENT_DEVICE;
 use crate::library::Library;
 use crate::font::Fonts;
 use crate::rtc::Rtc;
+use crate::wifi::{Radio, WifiManager};
 
 const KEYBOARD_LAYOUTS_DIRNAME: &str = "keyboard-layouts";
 const DICTIONARIES_DIRNAME: &str = "dictionaries";
@@ -46,22 +47,26 @@ pub struct Context {
     pub covered: bool,
     pub shared: bool,
     pub online: bool,
+    pub wifi: WifiManager,
     pub reader_hub: Option<crate::reader_hub::ui::Session>,
 }
 
 impl Context {
     pub fn new(fb: Box<dyn Framebuffer>, rtc: Option<Rtc>, library: Library,
                settings: Settings, fonts: Fonts, battery: Box<dyn Battery>,
-               frontlight: Box<dyn Frontlight>, lightsensor: Box<dyn LightSensor>) -> Context {
+               frontlight: Box<dyn Frontlight>, lightsensor: Box<dyn LightSensor>,
+               wifi: WifiManager) -> Context {
         let dims = fb.dims();
         let rotation = CURRENT_DEVICE.transformed_rotation(fb.rotation());
         let rng = Xoroshiro128Plus::seed_from_u64(Local::now().timestamp_subsec_nanos() as u64);
+        // A radio left connected (by Nickel) raises no `NetUp`.
+        let online = matches!(wifi.radio(), Radio::Connected(_));
         Context { fb, rtc, display: Display { dims, rotation },
                   library, settings, fonts, dictionaries: BTreeMap::new(),
                   keyboard_layouts: BTreeMap::new(), input_history: FxHashMap::default(),
                   battery, frontlight, lightsensor, notification_index: 0,
                   kb_rect: Rectangle::default(), rng, plugged: false, covered: false,
-                  shared: false, online: false, reader_hub: None }
+                  shared: false, online, wifi, reader_hub: None }
     }
 
     pub fn batch_import(&mut self) {

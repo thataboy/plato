@@ -18,6 +18,7 @@ pub mod view;
 pub mod metadata;
 pub mod rtc;
 pub mod settings;
+pub mod wifi;
 pub mod reader_hub;
 pub mod font;
 pub mod context;

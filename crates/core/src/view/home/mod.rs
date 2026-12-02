@@ -7,8 +7,10 @@ mod shelf;
 mod book;
 mod bottom_bar;
 
+use crate::wifi::{Lease, Radio, Use};
 use std::fs;
 use std::mem;
+use std::time::Instant;
 use std::thread;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -77,6 +79,23 @@ struct Fetcher {
     process: Child,
     sort_method: Option<SortMethod>,
     first_column: Option<FirstColumn>,
+    /// A running fetcher uses a radio that is on, until its `setWifi(false)`.
+    wants_wifi: bool,
+    wifi: Lease,
+}
+
+impl Fetcher {
+    fn hold_wifi(&mut self, context: &mut Context) {
+        if self.wants_wifi && context.wifi.radio() != Radio::Off {
+            // An automatic use of a radio already on: never denied, never an action.
+            self.wifi.take(&mut context.wifi, Use::Automatic, Instant::now()).ok();
+        }
+    }
+
+    fn release_wifi(&mut self, context: &mut Context) {
+        self.wants_wifi = false;
+        self.wifi.release(&mut context.wifi, Instant::now());
+    }
 }
 
 impl Home {
@@ -225,6 +244,7 @@ impl Home {
                 self.insert_fetcher(hook, hub, context);
             }
         }
+        self.hold_fetchers_wifi(context);
 
         let (files, dirs) = context.library.list(&self.current_directory,
                                                  self.query.as_ref(),
@@ -1010,7 +1030,7 @@ impl Home {
             let mut entries = vec![EntryKind::SubMenu("Library".to_string(), libraries)];
 
             if reader_hub::is_active(context) {
-                entries.insert(0, EntryKind::Command("Synchroniser".to_string(), EntryId::ReaderHubSync));
+                entries.insert(0, EntryKind::Command(reader_hub::sync_label(context).to_string(), EntryId::ReaderHubSync));
             }
 
             if !database.is_empty() {
@@ -1276,6 +1296,7 @@ impl Home {
             if fetcher.full_path == path {
                 unsafe { libc::kill(*id as libc::pid_t, libc::SIGTERM) };
                 fetcher.process.wait().ok();
+                fetcher.release_wifi(context);
                 if update {
                     if let Some(sort_method) = fetcher.sort_method {
                         hub.send(Event::Select(EntryId::Sort(sort_method))).ok();
@@ -1299,10 +1320,16 @@ impl Home {
         });
     }
 
+    fn hold_fetchers_wifi(&mut self, context: &mut Context) {
+        for fetcher in self.background_fetchers.values_mut() {
+            fetcher.hold_wifi(context);
+        }
+    }
+
     fn insert_fetcher(&mut self, hook: &Hook, hub: &Hub, context: &Context) {
         let library_path = &context.library.home;
         let save_path = context.library.home.join(&hook.path);
-        match self.spawn_child(library_path, &save_path, &hook.program, context.settings.wifi, context.online, hub) {
+        match self.spawn_child(library_path, &save_path, &hook.program, context.wifi.radio() != Radio::Off, context.online, hub) {
             Ok(process) => {
                 let mut sort_method = hook.sort_method;
                 let mut first_column = hook.first_column;
@@ -1315,7 +1342,8 @@ impl Home {
                 }
                 self.background_fetchers.insert(process.id(),
                                                 Fetcher { path: hook.path.clone(), full_path: save_path, process,
-                                                          sort_method, first_column });
+                                                          sort_method, first_column,
+                                                          wants_wifi: true, wifi: Lease::default() });
             },
             Err(e) => eprintln!("Can't spawn child: {:#}.", e),
         }
@@ -1354,7 +1382,12 @@ impl Home {
                             Some("setWifi") => {
                                 if let Some(enable) = event.get("enable")
                                                            .and_then(JsonValue::as_bool) {
-                                    hub2.send(Event::SetWifi(enable)).ok();
+                                    // Sent here, not by Home: Home may not be the current
+                                    // view, and then gets its events on a throwaway channel.
+                                    if enable {
+                                        hub2.send(Event::RequestNetwork(Use::Automatic)).ok();
+                                    }
+                                    hub2.send(Event::FetcherSetWifi(id, enable)).ok();
                                 }
                             },
                             Some("addDocument") => {
@@ -1743,6 +1776,7 @@ impl View for Home {
                 true
             },
             Event::Device(DeviceEvent::NetUp) => {
+                self.hold_fetchers_wifi(context);
                 for fetcher in self.background_fetchers.values_mut() {
                     if let Some(stdin) = fetcher.process.stdin.as_mut() {
                         writeln!(stdin, "{}", json!({"type": "network", "status": "up"})).ok();
@@ -1769,8 +1803,21 @@ impl View for Home {
                 }
                 true
             },
+            Event::FetcherSetWifi(id, enable) => {
+                if let Some(fetcher) = self.background_fetchers.get_mut(&id) {
+                    if !enable {
+                        fetcher.release_wifi(context);
+                    } else {
+                        // With the radio off, held at `NetUp`: the fetcher's thread asked for it.
+                        fetcher.wants_wifi = true;
+                        fetcher.hold_wifi(context);
+                    }
+                }
+                true
+            },
             Event::CheckFetcher(id) => {
                 if let Some(fetcher) = self.background_fetchers.get_mut(&id) {
+                    fetcher.release_wifi(context);
                     if let Ok(exit_status) = fetcher.process.wait() {
                         if !exit_status.success() {
                             let msg = format!("{}: abnormal process termination.", fetcher.path.display());

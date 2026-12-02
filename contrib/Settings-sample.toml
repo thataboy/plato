@@ -2,7 +2,10 @@
 # Possible values: "English", "Russian".
 keyboard-layout = "English"
 frontlight = true
-wifi = false
+# Possible values: "always", "on-demand", "off".
+wifi = "on-demand"
+# Minutes of inactivity before Wi-Fi is switched off (on-demand mode).
+wifi-idle-off = 3.0
 # Invert the display's colors.
 inverted = false
 # Handle the Sleep Cover event.

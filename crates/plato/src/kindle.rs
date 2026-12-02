@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+use plato_core::wifi::WifiMode;
 use plato_core::anyhow::{bail, Error};
 use plato_core::battery::{Battery, Status};
 use plato_core::framebuffer::voyage::VoyageFramebuffer;
@@ -39,7 +40,7 @@ pub fn prepare_settings(settings: &mut Settings) {
     settings.import.startup_trigger = true;
     settings.auto_suspend = 0.0;
     settings.auto_power_off = 0.0;
-    settings.wifi = false;
+    settings.wifi = WifiMode::OnDemand;
     settings.frontlight = false;
 }
 

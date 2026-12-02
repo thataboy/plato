@@ -154,7 +154,9 @@ impl Device {
                 Notice::Status(
                     s @ (StatusLine::Unreachable
                     | StatusLine::Unauthorized
-                    | StatusLine::Offline(_)),
+                    | StatusLine::Offline(_)
+                    | StatusLine::Paused(_)
+                    | StatusLine::WifiOff(_)),
                 ) => {
                     panic!("sync failed: {s}")
                 }

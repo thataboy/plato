@@ -6,6 +6,7 @@ What reader-kobo adds to thataboy's Plato:
 
 - A « Reader hub » library: collections as folders, groups of collections as folders with a second row of sub-folders (sorted ignoring case and accents), books carrying their series and number.
 - Two-way sync from the status line menu (« Synchroniser »): downloads with progress (« Téléchargement N/M »), reading positions and statuses pushed to the sources, offline queue.
+- A three-position Wi-Fi setting (« Wi-Fi » menu: « Toujours allumé », « Autorisé », « Éteint »; `wifi = "always" | "on-demand" | "off"` in `Settings.toml`): one manager switches the radio on for whatever needs it (only explicit gestures when « Éteint »), off after `wifi-idle-off` minutes without use and on sleep, and detects the connection by its IP address. Automatic syncs pause after a failed Wi-Fi wait (« Synchroniser et reprendre » lifts the pause).
 - Fixed-length progress bars in the library, the list kept on its page after a sync, a French AZERTY keyboard layout.
 - A fix for a layout panic on zero-width blocks (proposed upstream).
 - Development tools: an emulator driven through a control socket (`tools/emu`), end-to-end scenarios against a real local stack (`tools/e2e/run.py`, stack in reader-hub's `dev/stack`), and the Kobo build (`tools/kobo-build.sh`).

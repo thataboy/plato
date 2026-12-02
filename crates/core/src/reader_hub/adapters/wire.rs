@@ -156,8 +156,11 @@ pub struct HttpHub {
 impl HttpHub {
     pub fn new(url: &str, token: &str) -> Self {
         // ponytail: one 30 s timeout covers downloads too; split it if big files time out.
+        // No idle connections kept: the radio goes off between syncs, and a kept connection
+        // would then hang until the timeout instead of failing fast as "no network".
         let client = Client::builder()
             .timeout(std::time::Duration::from_secs(30))
+            .pool_max_idle_per_host(0)
             .build()
             .inspect_err(|e| eprintln!("reader-hub: can't build the HTTP client: {e}"))
             .ok();
@@ -574,34 +577,67 @@ mod tests {
         );
     }
 
+    /// One HTTP request, head and body; `None` once the client closed the connection.
+    fn read_request(reader: &mut impl std::io::BufRead) -> Option<String> {
+        let (mut head, mut len) = (String::new(), 0);
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap() == 0 {
+                return None;
+            }
+            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                len = v.trim().parse().unwrap();
+            }
+            head.push_str(&line);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let mut body = vec![0; len];
+        reader.read_exact(&mut body).unwrap();
+        head.push_str(&String::from_utf8(body).unwrap());
+        Some(head)
+    }
+
     /// Serves `response` to one request on a local port; yields the request received.
     fn serve(response: Vec<u8>) -> (String, std::sync::mpsc::Receiver<String>) {
-        use std::io::{BufRead, BufReader, Read, Write};
+        use std::io::{BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(stream);
-            let (mut head, mut len) = (String::new(), 0);
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    len = v.trim().parse().unwrap();
-                }
-                head.push_str(&line);
-                if line == "\r\n" {
-                    break;
-                }
-            }
-            let mut body = vec![0; len];
-            reader.read_exact(&mut body).unwrap();
-            head.push_str(&String::from_utf8(body).unwrap());
+            let head = read_request(&mut reader).unwrap();
             reader.get_mut().write_all(&response).unwrap();
             tx.send(head).unwrap();
         });
         (url, rx)
+    }
+
+    #[test]
+    fn each_sync_opens_a_new_connection() {
+        use std::io::{BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (accepted, connections) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                accepted.send(()).unwrap();
+                // Keep-alive: answers every request the connection carries.
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.unwrap());
+                    while read_request(&mut reader).is_some() {
+                        let ok = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{FIXTURE}", FIXTURE.len());
+                        reader.get_mut().write_all(ok.as_bytes()).unwrap();
+                    }
+                });
+            }
+        });
+        let hub = HttpHub::new(&url, "t");
+        hub.sync(&batch()).unwrap();
+        hub.sync(&batch()).unwrap();
+        assert_eq!(connections.try_iter().count(), 2);
     }
 
     fn http(status: &str, body: &str) -> Vec<u8> {

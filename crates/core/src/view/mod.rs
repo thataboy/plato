@@ -70,6 +70,7 @@ use self::key::KeyKind;
 use self::menu::MenuKind;
 use self::theme::ThemeProp;
 use crate::context::Context;
+use crate::wifi::{Use, WifiMode};
 
 // Border thicknesses in pixels, at 300 DPI.
 pub const THICKNESS_SMALL: f32 = 1.0;
@@ -408,6 +409,8 @@ pub enum Event {
     CloseListSearch,
     OpenSearchHit(usize),
     FetcherAddDocument(u32, Box<Info>),
+    /// A fetcher's `setWifi`.
+    FetcherSetWifi(u32, bool),
     ReaderHub(crate::reader_hub::worker::Notice),
     FetcherRemoveDocument(u32, PathBuf),
     FetcherSearch {
@@ -428,7 +431,12 @@ pub enum Event {
     Save,
     Guess,
     CheckBattery,
-    SetWifi(bool),
+    /// A one-off use of the network: switches the radio on if the use allows it.
+    RequestNetwork(Use),
+    /// Time to read the radio's state and apply the idle rule.
+    WifiPoll,
+    /// The radio's state changed.
+    WifiChanged,
     MightSuspend,
     PrepareSuspend,
     Suspend,
@@ -700,7 +708,7 @@ pub enum EntryId {
     ToggleFuzzy,
     ToggleInverted,
     ToggleDithered,
-    ToggleWifi,
+    SetWifiMode(WifiMode),
     Rotate(i8),
     Launch(AppCmd),
     SetPenSize(i32),

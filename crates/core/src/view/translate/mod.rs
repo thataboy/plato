@@ -1,5 +1,6 @@
 mod bottom_bar;
 
+use crate::wifi::Use;
 use crate::device::CURRENT_DEVICE;
 use crate::framebuffer::{Framebuffer, UpdateMode, Pixmap};
 use crate::geom::{Rectangle, Point, Dir, CycleDir, halves};
@@ -39,7 +40,6 @@ pub struct Translate {
     query: String,
     target: String,
     active: bool,
-    wifi: bool,
     is_stand_alone: bool,
     focus: Option<ViewId>,
 }
@@ -89,7 +89,6 @@ impl Translate {
                                               false, false);
         children.push(Box::new(bottom_bar) as Box<dyn View>);
 
-        let wifi = context.settings.wifi;
         let is_stand_alone = query.is_empty();
 
         rq.add(RenderData::new(id, rect, UpdateMode::Full));
@@ -110,7 +109,6 @@ impl Translate {
             source: source.to_string(),
             target: target.to_string(),
             active: false,
-            wifi,
             is_stand_alone,
             focus: None,
         }
@@ -320,9 +318,7 @@ impl View for Translate {
                 if context.online {
                     self.translate(rq, context);
                 } else {
-                    if !context.settings.wifi {
-                        hub.send(Event::SetWifi(true)).ok();
-                    }
+                    hub.send(Event::RequestNetwork(Use::Explicit)).ok();
                     hub.send(Event::Notify("Waiting for network connection.".to_string())).ok();
                 }
                 true
@@ -432,12 +428,6 @@ impl View for Translate {
             Event::Gesture(GestureEvent::Cross(_)) => {
                 hub.send(Event::Back).ok();
                 true
-            },
-            Event::Back => {
-                if !self.wifi {
-                    hub.send(Event::SetWifi(false)).ok();
-                }
-                false
             },
             _ => false,
         }

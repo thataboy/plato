@@ -13,6 +13,7 @@ use crate::frontlight::LightLevels;
 use crate::color::{Color, BLACK};
 use crate::device::CURRENT_DEVICE;
 use crate::unit::mm_to_px;
+use crate::wifi::WifiMode;
 
 pub use self::preset::{LightPreset, guess_frontlight};
 
@@ -118,7 +119,8 @@ pub struct Settings {
     pub selected_library: usize,
     pub keyboard_layout: String,
     pub frontlight: bool,
-    pub wifi: bool,
+    pub wifi: WifiMode,
+    pub wifi_idle_off: f32,
     pub inverted: bool,
     pub sleep_cover: bool,
     pub auto_share: bool,
@@ -692,7 +694,8 @@ impl Default for Settings {
             external_urls_queue: Some(PathBuf::from("bin/article_fetcher/urls.txt")),
             keyboard_layout: "English".to_string(),
             frontlight: true,
-            wifi: false,
+            wifi: WifiMode::default(),
+            wifi_idle_off: 3.0,
             inverted: false,
             sleep_cover: true,
             auto_share: false,
@@ -767,5 +770,35 @@ impl Default for Settings {
                 },
             ],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wifi_parses_off() {
+        let s: Settings = toml::from_str("wifi = \"off\"").unwrap();
+        assert_eq!(s.wifi, WifiMode::Off);
+    }
+
+    #[test]
+    fn wifi_defaults() {
+        let s: Settings = toml::from_str("").unwrap();
+        assert_eq!(s.wifi, WifiMode::OnDemand);
+        assert_eq!(s.wifi_idle_off, 3.0);
+    }
+
+    #[test]
+    fn wifi_serializes_as_string() {
+        let out = toml::to_string(&Settings::default()).unwrap();
+        assert!(out.contains("wifi = \"on-demand\""), "{out}");
+    }
+
+    #[test]
+    fn sample_settings_parse() {
+        let s: Settings = toml::from_str(include_str!("../../../../contrib/Settings-sample.toml")).unwrap();
+        assert_eq!(s.wifi, WifiMode::OnDemand);
     }
 }

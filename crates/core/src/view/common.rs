@@ -1,3 +1,4 @@
+use crate::wifi::WifiMode;
 use std::sync::mpsc;
 use chrono::Local;
 use crate::device::CURRENT_DEVICE;
@@ -98,6 +99,11 @@ pub fn toggle_main_menu(view: &mut dyn View, rect: Rectangle, enable: Option<boo
                                            EntryId::Launch(AppCmd::TouchEvents)),
                         EntryKind::Command("Rotation Values".to_string(),
                                            EntryId::Launch(AppCmd::RotationValues))];
+        let wifi = [(WifiMode::Always, "Toujours allumé"), (WifiMode::OnDemand, "Autorisé"), (WifiMode::Off, "Éteint")]
+            .into_iter()
+            .map(|(mode, label)| EntryKind::RadioButton(label.to_string(), EntryId::SetWifiMode(mode),
+                                                        context.wifi.mode() == mode))
+            .collect();
         let mut entries = vec![EntryKind::Command("About".to_string(),
                                                   EntryId::About),
                                EntryKind::Command("System Info".to_string(),
@@ -106,9 +112,7 @@ pub fn toggle_main_menu(view: &mut dyn View, rect: Rectangle, enable: Option<boo
                                EntryKind::CheckBox("Invert Colors".to_string(),
                                                    EntryId::ToggleInverted,
                                                    context.fb.inverted()),
-                               EntryKind::CheckBox("Enable WiFi".to_string(),
-                                                   EntryId::ToggleWifi,
-                                                   context.settings.wifi),
+                               EntryKind::SubMenu("Wi-Fi".to_string(), wifi),
                                EntryKind::Separator,
                                EntryKind::SubMenu("Rotate".to_string(), rotate),
                                EntryKind::Separator,

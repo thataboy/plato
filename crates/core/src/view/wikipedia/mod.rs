@@ -1,5 +1,6 @@
 mod bottom_bar;
 
+use crate::wifi::Use;
 use crate::device::CURRENT_DEVICE;
 use crate::framebuffer::{Framebuffer, UpdateMode, Pixmap};
 use crate::geom::{Rectangle, Dir, CycleDir, halves};
@@ -48,7 +49,6 @@ pub struct Wiki {
     count: usize,
     current_chapter: Option<usize>,
     mode: Mode,
-    wifi: bool,
     is_stand_alone: bool,
     focus: Option<ViewId>,
 }
@@ -97,7 +97,6 @@ impl Wiki {
                                               false, false, false);
         children.push(Box::new(bottom_bar) as Box<dyn View>);
 
-        let wifi = context.settings.wifi;
         let is_stand_alone = query.is_empty();
         let lang = context.settings.wikipedia_languages[0].to_owned();
 
@@ -121,7 +120,6 @@ impl Wiki {
             count: 0,
             current_chapter: None,
             mode: Mode::Search,
-            wifi,
             is_stand_alone,
             focus: None,
         }
@@ -396,9 +394,7 @@ impl View for Wiki {
                         _ => (),
                     }
                 } else if self.mode != Mode::Idle {
-                    if !context.settings.wifi {
-                        hub.send(Event::SetWifi(true)).ok();
-                    }
+                    hub.send(Event::RequestNetwork(Use::Explicit)).ok();
                     hub.send(Event::Notify("Waiting for network connection.".to_string())).ok();
                 }
                 true
@@ -512,12 +508,6 @@ impl View for Wiki {
             Event::Reseed => {
                 self.reseed(rq, context);
                 true
-            },
-            Event::Back => {
-                if !self.wifi {
-                    hub.send(Event::SetWifi(false)).ok();
-                }
-                false
             },
             _ => false,
         }
