@@ -1,6 +1,6 @@
 # reader-kobo on the Kobo Libra Colour: feasibility study
 
-Status: study accepted; phase 1 done, follow-ups in "Handoff". Date: 2026-12-02.
+Status: study accepted; phase 1 and docs done, follow-ups in "Handoff". Date: 2026-12-02.
 
 Goal: run reader-kobo (this Plato fork, synced with reader-hub) on Gabriel's new Kobo Libra Colour,
 next to the Libra H₂O it already runs on.
@@ -184,7 +184,7 @@ Total for a 4.x device: about **2.5 to 5 days**, most of it testing.
    - Next: real sleep on battery (wait 30 s before waking, three times), sleep on a charger then
      unplug (must go to sleep), Wi-Fi on where Nickel showed full bars, then `info.log`.
 2. **Fixes** (one PR each): change 3 first (#39, draft), then 2 (#40 first logs the data), then 4.
-3. **Docs** (change 5).
+3. **Docs** (change 5), done.
 
 ## Handoff (2026-12-02, evening)
 
@@ -201,24 +201,22 @@ Done:
   from `content` (132) and `volume_shortcovers` (66) in `KoboReader.sqlite`, and the H₂O's
   `ExcludeSyncFolders` line added under `[FeatureSettings]`. Backups:
   `~/.local/share/kobo-backups/libra-colour-2026-12-02/`.
+- #40 checked on the Colour (2026-12-02, 22:38): no more `insmod … File exists`, signal line
+  `215.` = −41 dBm = `wpa_cli` RSSI, so 69 on the 0..70 scale; Gabriel saw the maximum of bars.
+  Not checked: the wake-up path (only one Wi-Fi start since install), a side-by-side count with
+  Nickel's bars. Look at the next `info.log` that has a `SwitchOn: wake-up`.
+- Change 5, docs (this PR): README « Devices » section and install step 1 `ExcludeSyncFolders`
+  (before copying, so Nickel never indexes the icons), first-slice spec constraints.
 
 Open:
-1. **Check #40 on the Colour.** Installed on 2026-12-02 around 22:40: `dist/plato` and
-   `dist/scripts/wifi-enable.sh` built from `mtk-wifi-signal` at `a056892` (same code as the merged `1618f8e`), copied to the Colour's
-   `.adds/reader-kobo/` (identical, checked with `cmp`). At the next USB share, check in
-   `info.log`: the `wifi: … signal:` line, no more `insmod … File exists`, and ask Gabriel whether
-   the bars now match Nickel's. If one module still shows « File exists », its loaded name differs from its file
-   name (`cat /proc/modules` would tell).
-2. **Change 4, colour trial**: the Colour's `Settings.toml` already has `epub` and `pdf` in
+1. **Change 4, colour trial**: the Colour's `Settings.toml` already has `epub` and `pdf` in
    `dithered-kinds`, so EPUB/PDF use the colour waveforms. Ask Gabriel to compare a Readeck
    article with images and a PDF against `cbz`/images (toggle with the bottom-right gesture,
    `toggle-dithered`): colour rendering, ghosting, text sharpness, page-turn speed. Then decide the
    default for `dithered-kinds` on colour devices, and whether the home screen thumbnails should be
    dithered. Greys stay the default for reader-kobo's own UI (decision 2).
-3. **Change 5, docs**: README (supported devices: Libra H₂O and Libra Colour; MTK notes:
-   no sleep while charging, `ExcludeSyncFolders` so Nickel ignores `.adds/`), the first-slice spec's
-   constraints (two Kobos, MTK), and install step « add `ExcludeSyncFolders` » in the README.
-4. Later: offer the sleep guard upstream (decision 6), after a few weeks on the Colour.
+   Revisit the README once `dithered-kinds` is decided.
+2. Later: offer the sleep guard upstream (decision 6), after a few weeks on the Colour.
 
 Rules that still hold: identify the Colour by model 390 in `.kobo/version` before any write (the
 H₂O, model 384, is often mounted too and must not be touched, and another session tidies it);
@@ -229,8 +227,7 @@ libs).
 Not to redo: the hardware study, the firmware check (4.46), the reader-hub token
 (`~/.config/reader-hub/libra-colour.token`), the NickelMenu install (v0.6.0), the signal diagnosis.
 
-Worktree: `.claude/worktrees/kobo-colour` (branches `mtk-wifi-signal` for #40,
-`libra-colour-handoff` for this update).
+Worktree: `.claude/worktrees/kobo-colour-2` (branch `libra-colour-docs` for change 5).
 
 ## Decisions (Gabriel, 2026-12-02)
 

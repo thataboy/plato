@@ -70,6 +70,12 @@ first slice (Readeck only) is deployed. This document designs the client's first
 - Device: Kobo Libra H2O (model 384, firmware 4.38, armv7 hard-float, glibc 2.19 sysroot), 512 MB
   RAM, 1 GHz CPU, slow and short-lived Wi-Fi. Cross-built with koxtoolchain `kobov4` and the
   `arm-unknown-linux-gnueabihf` Rust target (proved by the spike builds of 2026-11-29).
+- Second device since 2026-12-02: Kobo Libra Colour (model 390, firmware 4.46, MediaTek MT8113T),
+  same binary, its own reader-hub token. MediaTek constraints: no sleep while plugged in (kernel
+  hang), Wi-Fi level read from the driver's dBm. See
+  `docs/plans/2026-12-02-libra-colour-feasibility.md`.
+- On both devices, Nickel is told to ignore `.adds/` (`ExcludeSyncFolders`), or it indexes
+  reader-kobo's icons as books.
 - Launched from NickelMenu, like KOReader today (`.adds/nm/perso`).
 - The device protocol is reader-hub's and is not changed by this slice
   (`internal/adapters/httpapi/wire.go` in reader-hub is the reference JSON).

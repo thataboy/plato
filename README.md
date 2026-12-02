@@ -13,16 +13,32 @@ What reader-kobo adds to thataboy's Plato:
 
 All reader-hub code lives in `crates/core/src/reader_hub/` (domain and adapters); the rest of Plato is touched only through small hooks, listed by `git diff upstream/master -- crates/ ':!crates/core/src/reader_hub'`.
 
+### Devices (reader-kobo)
+
+One binary for both devices, each with its own reader-hub device token:
+
+- *Libra H₂O* (model 384, firmware 4.38).
+- *Libra Colour* (model 390, firmware 4.46; stay on 4.x, NickelMenu does not support 5.x or the 6.0 beta). Its MediaTek chip changes two things:
+  - The device does not go to sleep while plugged in (wall or computer), whether the power button, the cover or the idle timer asks: on MediaTek, sleeping while charging can hang the kernel. The sleep screen shows and the light and Wi-Fi go off, but the actual suspend is retried every 15 s while plugged in.
+  - The Wi-Fi level comes from the driver's dBm (the quality column of `/proc/net/wireless` is always 0 with `wlan_drv_gen4m`).
+
 ### Installation (reader-kobo)
 
-1. Build the package (see [doc/BUILD.md](doc/BUILD.md), `tools/kobo-build.sh`) and copy the contents of `dist/` to `/mnt/onboard/.adds/reader-kobo/` on the e-reader.
-2. With [NickelMenu](https://pgaskin.net/NickelMenu/), create `/mnt/onboard/.adds/nm/reader-hub` with the line from `contrib/nickelmenu-reader-hub`:
+1. Before copying anything, so that Nickel does not index reader-kobo's files (reader-kobo's icons would show up as books): with the e-reader shared over USB, add this line under `[FeatureSettings]` in `.kobo/Kobo/Kobo eReader.conf` (create the section if missing), then eject:
+
+   ```ini
+   ExcludeSyncFolders=(\\.(?!kobo|adobe).+|([^.][^/]*/)+\\..+)
+   ```
+
+   Nickel then ignores dot folders at the root (`.adds/` included, `.kobo*` and `.adobe*` excepted) and dot files in sub-folders: books kept in a hidden folder no longer show in Nickel.
+2. Build the package (see [doc/BUILD.md](doc/BUILD.md), `tools/kobo-build.sh`) and copy the contents of `dist/` to `/mnt/onboard/.adds/reader-kobo/` on the e-reader.
+3. With [NickelMenu](https://pgaskin.net/NickelMenu/), create `/mnt/onboard/.adds/nm/reader-hub` with the line from `contrib/nickelmenu-reader-hub`:
 
    ```
    menu_item : main : Reader hub : cmd_spawn : quiet : exec /mnt/onboard/.adds/reader-kobo/plato.sh
    ```
 
-3. Create `/mnt/onboard/.adds/reader-kobo/Settings.toml` from `Settings-sample.toml` and add:
+4. Create `/mnt/onboard/.adds/reader-kobo/Settings.toml` from `Settings-sample.toml` and add:
 
    ```toml
    keyboard-layout = "Français"  # optional: AZERTY, accents on Alt+Shift; before any [section]
