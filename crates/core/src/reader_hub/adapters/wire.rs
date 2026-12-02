@@ -175,9 +175,16 @@ impl HttpHub {
     }
 }
 
-/// 401/403 → Unauthorized; connection errors, timeouts and other non-2xx → Unreachable.
+/// 401/403 → Unauthorized; connection failures → NoNetwork; timeouts and other non-2xx →
+/// Unreachable.
 fn checked(r: reqwest::Result<Response>) -> Result<Response, HubError> {
-    let r = r.map_err(|_| HubError::Unreachable)?;
+    let r = r.map_err(|e| {
+        if e.is_connect() {
+            HubError::NoNetwork
+        } else {
+            HubError::Unreachable
+        }
+    })?;
     match r.status().as_u16() {
         401 | 403 => Err(HubError::Unauthorized),
         _ if !r.status().is_success() => Err(HubError::Unreachable),
@@ -649,7 +656,7 @@ mod tests {
         drop(closed);
         assert_eq!(
             HttpHub::new(&url, "t").sync(&batch()),
-            Err(HubError::Unreachable)
+            Err(HubError::NoNetwork)
         );
     }
 

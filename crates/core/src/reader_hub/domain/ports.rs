@@ -6,6 +6,9 @@ use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HubError {
+    /// The connection could not be made at all (DNS, no route, refused).
+    NoNetwork,
+    /// The server did not answer properly: timeout, non-2xx, cut body.
     Unreachable,
     Unauthorized,
     /// The reply was truncated, partial or malformed.

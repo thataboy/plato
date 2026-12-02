@@ -17,8 +17,6 @@ use std::sync::mpsc::Sender;
 pub struct Session {
     tx: Sender<Command>,
     library_path: PathBuf,
-    /// The emulator: no Wi-Fi to manage.
-    always_online: bool,
     status: Option<StatusLine>,
     manifest: Option<Reply>,
     open: worker::Open,
@@ -45,7 +43,7 @@ pub fn declare_library(settings: &mut Settings) {
 
 /// Without `[reader-hub]`, does nothing. Otherwise starts the worker, and syncs if its library
 /// is selected.
-pub fn start(context: &mut Context, hub: &Sender<Event>, always_online: bool) {
+pub fn start(context: &mut Context, hub: &Sender<Event>) {
     let Some(rh) = context.settings.reader_hub.clone() else { return };
     if let Err(e) = fs::create_dir_all(&rh.library_path) {
         eprintln!("reader-hub: can't create {}: {}", rh.library_path.display(), e);
@@ -61,7 +59,6 @@ pub fn start(context: &mut Context, hub: &Sender<Event>, always_online: bool) {
     context.reader_hub = Some(Session {
         tx,
         library_path,
-        always_online,
         status: None,
         manifest,
         open,
@@ -84,25 +81,22 @@ pub fn library_loaded(context: &mut Context) {
     let Some(s) = active(context) else { return };
     let dirs = s.manifest.as_ref().map(plato::virtual_dirs);
     context.library.set_virtual_dirs(dirs);
-    sync(context);
+    sync(context, false);
 }
 
-/// Records the local reading states, then syncs.
-pub fn sync(context: &Context) {
+/// Records the local reading states, then syncs. `manual`: asked by the reader from the menu.
+pub fn sync(context: &Context, manual: bool) {
     let Some(s) = active(context) else { return };
     snapshot(s, &context.library);
-    let online = s.always_online || context.online;
-    s.tx.send(Command::Sync { online }).ok();
+    s.tx.send(Command::Sync { manual, may_ask_wifi: true }).ok();
 }
 
 /// « Ajouter à Readeck »: the worker queues the link, sent with the next sync (started now if
-/// online and the reader-hub library is selected).
+/// the reader-hub library is selected).
 pub fn save_link(context: &Context, url: &str) {
     let Some(s) = &context.reader_hub else { return };
     s.tx.send(Command::Save(url.to_string())).ok();
-    if s.always_online || context.online {
-        sync(context);
-    }
+    sync(context, false);
 }
 
 fn snapshot(s: &Session, library: &Library) {
@@ -124,7 +118,7 @@ pub fn reader_closed(context: &mut Context) {
     if let Some(s) = &context.reader_hub {
         s.open.lock().unwrap().take();
     }
-    sync(context);
+    sync(context, false);
 }
 
 /// Before "Mark As": a reader-hub document leaving Finished restarts from the beginning.

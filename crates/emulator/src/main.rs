@@ -280,7 +280,7 @@ fn main() -> Result<(), Error> {
 
     let mut history: Vec<Box<dyn View>> = Vec::new();
     let mut rq = RenderQueue::new();
-    plato_core::reader_hub::ui::start(&mut context, &tx, true);
+    plato_core::reader_hub::ui::start(&mut context, &tx);
     let mut view: Box<dyn View> = Box::new(Home::new(context.fb.rect(), &tx,
                                                      &mut rq, &mut context)?);
 

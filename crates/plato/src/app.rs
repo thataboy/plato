@@ -490,7 +490,7 @@ pub fn run() -> Result<(), Error> {
         process_render_queue(&splash, &mut rq, &mut context, &mut updating);
         wait_for_all(&mut updating, &mut context);
     }
-    reader_hub::start(&mut context, &tx, false);
+    reader_hub::start(&mut context, &tx);
     let mut view: Box<dyn View> = Box::new(Home::new(context.fb.rect(), &tx, &mut rq, &mut context)?);
     let mut resuming = startup_book.is_some();
     if resuming {

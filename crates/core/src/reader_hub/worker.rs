@@ -19,20 +19,39 @@ use std::fmt;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// How long a sync waits for Wi-Fi it asked for.
-pub const WIFI_WAIT: Duration = Duration::from_secs(45);
+/// The worker's delays.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Timing {
+    /// How long a sync waits for Wi-Fi it asked for.
+    pub wifi_wait: Duration,
+    /// The download progress is shown at most this often: each change repaints the status line.
+    pub progress_every: Duration,
+    /// A sync shows its elapsed seconds once it has lasted this long.
+    pub show_after: Duration,
+    /// The elapsed seconds are refreshed this often.
+    pub tick: Duration,
+}
 
-/// The download progress is shown at most this often: each change repaints the status line.
-pub const PROGRESS_EVERY: Duration = Duration::from_secs(2);
+impl Default for Timing {
+    fn default() -> Self {
+        Timing {
+            wifi_wait: Duration::from_secs(45),
+            progress_every: Duration::from_secs(2),
+            show_after: Duration::from_secs(10),
+            tick: Duration::from_secs(2),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
-    /// `online`: whether Wi-Fi is up when the sync is asked for.
-    Sync { online: bool },
+    /// `manual`: asked by the reader, not by an event. `may_ask_wifi`: the worker may turn
+    /// Wi-Fi on if the server can't be reached for lack of a network.
+    Sync { manual: bool, may_ask_wifi: bool },
     /// Wi-Fi came up; only ends a running Wi-Fi wait.
     NetUp,
     /// Plato's current view of the reader-hub documents.
@@ -48,7 +67,7 @@ pub type Open = Arc<Mutex<Option<String>>>;
 #[derive(Debug, Clone, PartialEq)]
 pub enum Notice {
     Status(StatusLine),
-    /// Turn Wi-Fi on (true) or back off (false).
+    /// The sync needs the network (true) or no longer does (false). Always in pairs.
     WantWifi(bool),
     /// A reply was adopted: Plato applies the plan and refreshes from the manifest.
     Applied(NativePlan, Reply),
@@ -56,7 +75,10 @@ pub enum Notice {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum StatusLine {
-    Syncing,
+    /// Seconds since the sync started, once it has lasted a while.
+    Syncing(Option<u64>),
+    /// Waiting for the Wi-Fi the sync asked for; same seconds as `Syncing`.
+    Connecting(Option<u64>),
     /// Files fetched in this pass, failures included, out of `total`.
     Downloading { done: usize, total: usize },
     /// Local time, like "19 h 26".
@@ -72,7 +94,10 @@ pub enum StatusLine {
 impl fmt::Display for StatusLine {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            StatusLine::Syncing => write!(f, "Synchronisation…"),
+            StatusLine::Syncing(None) => write!(f, "Synchronisation…"),
+            StatusLine::Syncing(Some(s)) => write!(f, "Synchronisation… {s} s"),
+            StatusLine::Connecting(None) => write!(f, "Connexion au Wi-Fi…"),
+            StatusLine::Connecting(Some(s)) => write!(f, "Connexion au Wi-Fi… {s} s"),
             StatusLine::Downloading { done, total } => write!(f, "Téléchargement {done}/{total}"),
             StatusLine::SyncedAt(t) => write!(f, "Synchronisé à {t}"),
             StatusLine::Offline(n) => write!(f, "Hors ligne, {n} en attente"),
@@ -87,14 +112,14 @@ impl fmt::Display for StatusLine {
 pub fn spawn(
     settings: ReaderHubSettings,
     open: Open,
-    notices: impl Fn(Notice) + Send + 'static,
+    notices: impl Fn(Notice) + Send + Sync + 'static,
 ) -> Sender<Command> {
     let store = JsonFileStore {
         path: settings.library_path.join(STATE_FILE),
     };
     let dir = settings.library_path.clone();
     let hub = move || HttpHub::new(&settings.url, &settings.token);
-    spawn_with(hub, store, dir, open, WIFI_WAIT, PROGRESS_EVERY, notices)
+    spawn_with(hub, store, dir, open, Timing::default(), notices)
 }
 
 /// `hub` is built on the worker thread.
@@ -103,9 +128,8 @@ pub(crate) fn spawn_with<H: Hub>(
     store: impl StateStore + Send + 'static,
     dir: PathBuf,
     open: Open,
-    wifi_wait: Duration,
-    progress_every: Duration,
-    notices: impl Fn(Notice) + Send + 'static,
+    timing: Timing,
+    notices: impl Fn(Notice) + Send + Sync + 'static,
 ) -> Sender<Command> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
@@ -122,9 +146,9 @@ pub(crate) fn spawn_with<H: Hub>(
             },
             dir,
             open,
-            wifi_wait,
-            progress_every,
-            notify: notices,
+            timing,
+            notify: Arc::new(notices),
+            ticker: None,
             rx,
         };
         w.run();
@@ -139,34 +163,101 @@ struct Worker<H, S, F> {
     positions: Positions,
     state: ClientState,
     open: Open,
-    wifi_wait: Duration,
-    progress_every: Duration,
-    notify: F,
+    timing: Timing,
+    notify: Arc<F>,
+    /// Shows the elapsed time while a sync runs.
+    ticker: Option<Ticker>,
     rx: Receiver<Command>,
 }
 
-impl<H: Hub, S: StateStore, F: Fn(Notice)> Worker<H, S, F> {
+/// What the sync is doing, as the ticker sees it.
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    Syncing,
+    Connecting,
+    /// Shows its own progress: no elapsed time.
+    Downloading,
+    /// The ticker stops.
+    Done,
+}
+
+/// Republishes the current phase with the elapsed time every `tick` once `show_after` has
+/// passed. Publishes only under the phase lock, and dropping it sets `Phase::Done` and joins
+/// the thread: nothing is published after the drop, even when unwinding from a panic.
+struct Ticker {
+    start: Instant,
+    phase: Arc<(Mutex<Phase>, Condvar)>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Ticker {
+    fn start(start: Instant, timing: Timing, notify: Arc<impl Fn(Notice) + Send + Sync + 'static>) -> Ticker {
+        let phase = Arc::new((Mutex::new(Phase::Syncing), Condvar::new()));
+        let shared = phase.clone();
+        let Timing { show_after, tick, .. } = timing;
+        let thread = thread::spawn(move || {
+            let (lock, wake) = &*shared;
+            let mut next = start + show_after;
+            let mut current = lock.lock().unwrap();
+            while *current != Phase::Done {
+                let left = next.saturating_duration_since(Instant::now());
+                if !left.is_zero() {
+                    current = wake.wait_timeout(current, left).unwrap().0;
+                    continue;
+                }
+                if let Some(status) = current.status(Some(start.elapsed().as_secs())) {
+                    notify(Notice::Status(status));
+                }
+                next = Instant::now() + tick;
+            }
+        });
+        Ticker { start, phase, thread: Some(thread) }
+    }
+}
+
+impl Drop for Ticker {
+    fn drop(&mut self) {
+        // Poisoned by a panic while publishing: still stop the thread, don't panic again.
+        *self.phase.0.lock().unwrap_or_else(|e| e.into_inner()) = Phase::Done;
+        self.phase.1.notify_one();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Phase {
+    fn status(self, elapsed: Option<u64>) -> Option<StatusLine> {
+        match self {
+            Phase::Syncing => Some(StatusLine::Syncing(elapsed)),
+            Phase::Connecting => Some(StatusLine::Connecting(elapsed)),
+            Phase::Downloading | Phase::Done => None,
+        }
+    }
+}
+
+impl<H: Hub, S: StateStore, F: Fn(Notice) + Send + Sync + 'static> Worker<H, S, F> {
     /// Commands are read only between passes and during the Wi-Fi wait: those sent while a
     /// batch is in flight wait in the channel, so `record_local` never runs between
     /// taking a batch and the adoption of its reply.
     fn run(&mut self) {
         while let Ok(cmd) = self.rx.recv() {
             let mut next = self.handle(cmd);
-            while let Some(online) = next {
-                self.sync(online);
-                // Syncs received meanwhile coalesce into one more pass, with the latest online.
+            while let Some(ask) = next {
+                self.sync(ask);
+                // Syncs received meanwhile coalesce into one more pass.
                 next = None;
                 while let Ok(cmd) = self.rx.try_recv() {
-                    next = self.handle(cmd).or(next);
+                    next = merge(next, self.handle(cmd));
                 }
             }
         }
     }
 
-    /// Applies a command; `Some(online)` if it asks for a sync.
-    fn handle(&mut self, cmd: Command) -> Option<bool> {
+    /// Applies a command; `Some` if it asks for a sync.
+    fn handle(&mut self, cmd: Command) -> Option<Ask> {
         match cmd {
-            Command::Sync { online } => return Some(online),
+            Command::Sync { manual, may_ask_wifi } => return Some(Ask { manual, may_ask_wifi }),
             Command::NetUp => {}
             Command::Snapshot(docs) => {
                 let docs: Vec<LocalDoc> = docs.iter().map(|d| self.local_doc(d)).collect();
@@ -181,29 +272,75 @@ impl<H: Hub, S: StateStore, F: Fn(Notice)> Worker<H, S, F> {
         None
     }
 
-    fn sync(&mut self, online: bool) {
-        (self.notify)(Notice::Status(StatusLine::Syncing));
-        let asked = !online;
-        if asked {
-            (self.notify)(Notice::WantWifi(true));
-            if !self.wait_for_wifi() {
-                self.finish(
-                    SyncResult::Offline,
-                    StatusLine::Offline(self.state.queue.len() + self.state.pending_links.len()),
-                );
-                (self.notify)(Notice::WantWifi(false));
-                return;
+    /// Posts first: Wi-Fi is asked for only if the server can't be reached for lack of a network.
+    fn sync(&mut self, ask: Ask) {
+        let start = Instant::now();
+        (self.notify)(Notice::Status(StatusLine::Syncing(None)));
+        self.ticker = Some(Ticker::start(start, self.timing, self.notify.clone()));
+        let trigger = if ask.manual { "manual" } else { "auto" };
+        eprintln!(
+            "reader-hub: {} sync {trigger}",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+        );
+        let mut asked = false;
+        let (result, error) = match self.post() {
+            Some(done) => done,
+            None if !ask.may_ask_wifi => self.finish_offline(Some(HubError::NoNetwork)),
+            None => {
+                asked = true;
+                (self.notify)(Notice::WantWifi(true));
+                self.enter(Phase::Connecting);
+                if self.wait_for_wifi() {
+                    self.enter(Phase::Syncing);
+                    match self.post() {
+                        Some(done) => done,
+                        None => {
+                            self.finish(SyncResult::Unreachable, StatusLine::Unreachable);
+                            (SyncResult::Unreachable, Some(HubError::NoNetwork))
+                        }
+                    }
+                } else {
+                    self.finish_offline(None)
+                }
             }
-        }
-        self.post();
+        };
         if asked {
             (self.notify)(Notice::WantWifi(false));
         }
+        eprintln!(
+            "reader-hub: {} sync {}: {:?} after {} s, Wi-Fi {}{}",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+            trigger,
+            result,
+            start.elapsed().as_secs(),
+            if asked { "asked" } else { "not asked" },
+            error.map(|e| format!(", {e:?}")).unwrap_or_default(),
+        );
+    }
+
+    /// Shows `phase` at once: the Wi-Fi wait without a time, the request again with the
+    /// elapsed time if it is already shown.
+    fn enter(&self, phase: Phase) {
+        let Some(t) = &self.ticker else { return };
+        let mut current = t.phase.0.lock().unwrap();
+        *current = phase;
+        let elapsed = t.start.elapsed();
+        let shown = (phase != Phase::Connecting && elapsed >= self.timing.show_after)
+            .then(|| elapsed.as_secs());
+        if let Some(status) = phase.status(shown) {
+            (self.notify)(Notice::Status(status));
+        }
+    }
+
+    fn finish_offline(&mut self, error: Option<HubError>) -> (SyncResult, Option<HubError>) {
+        let queued = self.state.queue.len() + self.state.pending_links.len();
+        self.finish(SyncResult::Offline, StatusLine::Offline(queued));
+        (SyncResult::Offline, error)
     }
 
     /// Waits for `NetUp`, handling the other commands; a pass has not started yet.
     fn wait_for_wifi(&mut self) -> bool {
-        let deadline = Instant::now() + self.wifi_wait;
+        let deadline = Instant::now() + self.timing.wifi_wait;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match self.rx.recv_timeout(left) {
@@ -218,7 +355,8 @@ impl<H: Hub, S: StateStore, F: Fn(Notice)> Worker<H, S, F> {
         }
     }
 
-    fn post(&mut self) {
+    /// `None` for lack of a network, nothing finished; otherwise the finished outcome.
+    fn post(&mut self) -> Option<(SyncResult, Option<HubError>)> {
         let held = self.state.manifest.as_ref().map(|m| self.held(m)).unwrap_or_default();
         let batch = Batch {
             updates: self.state.queue.clone(),
@@ -232,11 +370,14 @@ impl<H: Hub, S: StateStore, F: Fn(Notice)> Worker<H, S, F> {
         };
         let mut reply = match self.hub.sync(&batch) {
             Ok(r) => r,
+            Err(HubError::NoNetwork) => return None,
             Err(HubError::Unauthorized) => {
-                return self.finish(SyncResult::Unauthorized, StatusLine::Unauthorized);
+                self.finish(SyncResult::Unauthorized, StatusLine::Unauthorized);
+                return Some((SyncResult::Unauthorized, Some(HubError::Unauthorized)));
             }
-            Err(HubError::Unreachable | HubError::Incomplete) => {
-                return self.finish(SyncResult::Unreachable, StatusLine::Unreachable);
+            Err(e @ (HubError::Unreachable | HubError::Incomplete)) => {
+                self.finish(SyncResult::Unreachable, StatusLine::Unreachable);
+                return Some((SyncResult::Unreachable, Some(e)));
             }
         };
         let sent: Vec<String> = batch.updates.into_iter().map(|u| u.id).collect();
@@ -268,21 +409,23 @@ impl<H: Hub, S: StateStore, F: Fn(Notice)> Worker<H, S, F> {
             StatusLine::SaveRefused(refused.join(" ; "))
         };
         self.finish(SyncResult::Ok, status);
+        Some((SyncResult::Ok, None))
     }
 
     /// Downloads `todo`, showing the progress at start, at the end, and at most every
-    /// `progress_every` in between.
+    /// `timing.progress_every` in between.
     fn download_all(&self, todo: &[(String, String)]) {
         if todo.is_empty() {
             return;
         }
+        self.enter(Phase::Downloading);
         let total = todo.len();
         let show = |done| (self.notify)(Notice::Status(StatusLine::Downloading { done, total }));
         show(0);
         let mut shown = Instant::now();
         for (i, (id, version)) in todo.iter().enumerate() {
             self.download(id, version);
-            if i + 1 < total && shown.elapsed() >= self.progress_every {
+            if i + 1 < total && shown.elapsed() >= self.timing.progress_every {
                 show(i + 1);
                 shown = Instant::now();
             }
@@ -334,8 +477,10 @@ impl<H: Hub, S: StateStore, F: Fn(Notice)> Worker<H, S, F> {
         self.open.lock().unwrap().clone()
     }
 
-    /// Records the outcome (read by tools/e2e) and shows it.
+    /// Records the outcome (read by tools/e2e) and shows it, the ticker stopped.
     fn finish(&mut self, result: SyncResult, status: StatusLine) {
+        // Joins the ticker before the final status.
+        self.ticker = None;
         self.state.last_sync = Some(SyncOutcome {
             at: chrono::Local::now().to_rfc3339(),
             result,
@@ -348,6 +493,23 @@ impl<H: Hub, S: StateStore, F: Fn(Notice)> Worker<H, S, F> {
         if let Err(e) = self.store.save(&self.state) {
             eprintln!("reader-hub: can't save the state: {}", e);
         }
+    }
+}
+
+/// What a sync was asked for; syncs coalesced into one pass are OR-ed.
+#[derive(Clone, Copy)]
+struct Ask {
+    manual: bool,
+    may_ask_wifi: bool,
+}
+
+fn merge(a: Option<Ask>, b: Option<Ask>) -> Option<Ask> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(Ask {
+            manual: a.manual || b.manual,
+            may_ask_wifi: a.may_ask_wifi || b.may_ask_wifi,
+        }),
+        (a, b) => a.or(b),
     }
 }
 
@@ -467,11 +629,16 @@ mod tests {
     }
 
     fn rig(name: &str, state: ClientState, wait: Duration, hub: FakeHub) -> Rig {
-        rig_every(name, state, wait, hub, PROGRESS_EVERY)
+        rig_every(name, state, wait, hub, Timing::default().progress_every)
     }
 
     /// `every`: the download progress interval.
     fn rig_every(name: &str, state: ClientState, wait: Duration, hub: FakeHub, every: Duration) -> Rig {
+        let timing = Timing { wifi_wait: wait, progress_every: every, ..Timing::default() };
+        rig_timing(name, state, hub, timing)
+    }
+
+    fn rig_timing(name: &str, state: ClientState, hub: FakeHub, timing: Timing) -> Rig {
         let dir = TempDir::new(name);
         let hub = Arc::new(hub);
         let store = Arc::new(Mutex::new(state));
@@ -483,8 +650,7 @@ mod tests {
             store.clone(),
             dir.to_path_buf(),
             open.clone(),
-            wait,
-            every,
+            timing,
             move |n| {
                 let _ = ntx.send(n);
             },
@@ -591,8 +757,27 @@ mod tests {
         assert_ne!(fresh.to_protocol("d1", "v1", offset + 1, Some(&other)), Some(other));
     }
 
-    const ONLINE: Command = Command::Sync { online: true };
-    const OFFLINE: Command = Command::Sync { online: false };
+    const WIFI_WAIT: Duration = Duration::from_secs(45);
+    const AUTO: Command = Command::Sync { manual: false, may_ask_wifi: true };
+    const MANUAL: Command = Command::Sync { manual: true, may_ask_wifi: true };
+    const AUTO_NO_WIFI: Command = Command::Sync { manual: false, may_ask_wifi: false };
+
+    /// The hub answers "no network" first.
+    fn offline_hub() -> FakeHub {
+        offline_hub_n(1)
+    }
+
+    fn offline_hub_n(n: usize) -> FakeHub {
+        let hub = FakeHub::default();
+        for _ in 0..n {
+            hub.replies.lock().unwrap().push_back(Err(HubError::NoNetwork));
+        }
+        hub
+    }
+
+    fn asked_wifi(notices: &[Notice]) -> bool {
+        notices.iter().any(|n| matches!(n, Notice::WantWifi(_)))
+    }
 
     fn synced() -> StatusLine {
         StatusLine::SyncedAt(String::new())
@@ -611,12 +796,12 @@ mod tests {
             FakeHub::default(),
             Duration::ZERO,
         );
-        r.send(ONLINE);
+        r.send(AUTO);
         let (notices, ..) = r.finish();
         assert_eq!(
             statuses(&notices),
             vec![
-                StatusLine::Syncing,
+                StatusLine::Syncing(None),
                 downloading(0, 2),
                 downloading(1, 2),
                 downloading(2, 2),
@@ -633,10 +818,10 @@ mod tests {
         for f in ["d1-v1.epub", "d2-v2.epub"] {
             fs::write(r.dir.join(f), "epub").unwrap();
         }
-        r.send(ONLINE);
+        r.send(AUTO);
         let (notices, _, hub, _dir) = r.finish();
         assert_eq!(hub.sent.lock().unwrap()[0].held.len(), 2);
-        assert_eq!(statuses(&notices), vec![StatusLine::Syncing, synced()]);
+        assert_eq!(statuses(&notices), vec![StatusLine::Syncing(None), synced()]);
     }
 
     /// A client holding doc "d" with one finished-reading update queued.
@@ -648,7 +833,13 @@ mod tests {
 
     #[test]
     fn status_line_is_french() {
-        assert_eq!(StatusLine::Syncing.to_string(), "Synchronisation…");
+        assert_eq!(StatusLine::Syncing(None).to_string(), "Synchronisation…");
+        assert_eq!(StatusLine::Syncing(Some(14)).to_string(), "Synchronisation… 14 s");
+        assert_eq!(StatusLine::Connecting(None).to_string(), "Connexion au Wi-Fi…");
+        assert_eq!(
+            StatusLine::Connecting(Some(12)).to_string(),
+            "Connexion au Wi-Fi… 12 s"
+        );
         assert_eq!(
             StatusLine::SyncedAt("19 h 26".into()).to_string(),
             "Synchronisé à 19 h 26"
@@ -672,10 +863,10 @@ mod tests {
     }
 
     #[test]
-    fn worker_posts_queue_and_applies_reply() {
+    fn online_sync_never_asks_wifi() {
         let r = rig("posts", reading(), WIFI_WAIT, FakeHub::default());
         r.send(Command::Snapshot(native(LocalStatus::Finished, None)));
-        r.send(ONLINE);
+        r.send(AUTO);
         let (notices, state, hub, dir) = r.finish();
 
         let sent = hub.sent.lock().unwrap().clone();
@@ -702,9 +893,9 @@ mod tests {
         );
         assert_eq!(
             statuses(&notices),
-            vec![StatusLine::Syncing, downloading(0, 2), downloading(2, 2), synced()]
+            vec![StatusLine::Syncing(None), downloading(0, 2), downloading(2, 2), synced()]
         );
-        assert!(!notices.iter().any(|n| matches!(n, Notice::WantWifi(_))));
+        assert!(!asked_wifi(&notices));
     }
 
     #[test]
@@ -729,7 +920,7 @@ mod tests {
         // One pass at a time: syncs sent together coalesce.
         let mut ends = vec![];
         for _ in 0..3 {
-            r.send(ONLINE);
+            r.send(AUTO);
             loop {
                 if let Notice::Status(s @ (StatusLine::SyncedAt(_) | StatusLine::SaveRefused(_))) =
                     r.notices.recv().unwrap()
@@ -767,8 +958,8 @@ mod tests {
     fn offline_count_includes_saves() {
         let mut s = queued();
         record_save(&mut s, "https://a.example/");
-        let r = rig("offline-saves", s, Duration::ZERO, FakeHub::default());
-        r.send(OFFLINE);
+        let r = rig("offline-saves", s, Duration::ZERO, offline_hub());
+        r.send(AUTO);
         let (notices, ..) = r.finish();
         assert!(statuses(&notices).contains(&StatusLine::Offline(2)));
     }
@@ -782,13 +973,13 @@ mod tests {
             .push_back(Err(HubError::Incomplete));
         let before = queued();
         let r = rig("truncated", before.clone(), WIFI_WAIT, hub);
-        r.send(ONLINE);
+        r.send(AUTO);
         let (notices, state, _, _dir) = r.finish();
         assert_eq!(state.queue, before.queue);
         assert_eq!(state.docs, before.docs);
         assert_eq!(
             statuses(&notices),
-            vec![StatusLine::Syncing, StatusLine::Unreachable]
+            vec![StatusLine::Syncing(None), StatusLine::Unreachable]
         );
         assert!(!notices.iter().any(|n| matches!(n, Notice::Applied(..))));
     }
@@ -802,26 +993,21 @@ mod tests {
             .push_back(Err(HubError::Unauthorized));
         let before = queued();
         let r = rig("unauthorized", before.clone(), WIFI_WAIT, hub);
-        r.send(ONLINE);
+        r.send(AUTO);
         let (notices, state, _, _dir) = r.finish();
         assert_eq!(state.queue, before.queue);
         assert_eq!(
             statuses(&notices),
-            vec![StatusLine::Syncing, StatusLine::Unauthorized]
+            vec![StatusLine::Syncing(None), StatusLine::Unauthorized]
         );
     }
 
     #[test]
     fn worker_gives_up_without_network() {
-        let r = rig(
-            "offline",
-            queued(),
-            Duration::from_millis(20),
-            FakeHub::default(),
-        );
+        let r = rig("offline", queued(), Duration::from_millis(20), offline_hub());
         // Ignored: no wait is running.
         r.send(Command::NetUp);
-        r.send(OFFLINE);
+        r.send(AUTO);
         // The sender stays alive: only the bounded wait can end the pass.
         let mut notices = vec![];
         while notices.last() != Some(&Notice::WantWifi(false)) {
@@ -831,31 +1017,84 @@ mod tests {
         assert_eq!(
             notices,
             vec![
-                Notice::Status(StatusLine::Syncing),
+                Notice::Status(StatusLine::Syncing(None)),
                 Notice::WantWifi(true),
+                Notice::Status(StatusLine::Connecting(None)),
                 Notice::Status(StatusLine::Offline(1)),
                 Notice::WantWifi(false),
             ]
         );
         let (rest, state, hub, _dir) = r.finish();
         assert!(rest.is_empty());
-        assert!(hub.sent.lock().unwrap().is_empty());
+        assert_eq!(hub.sent.lock().unwrap().len(), 1);
         assert_eq!(state.queue.len(), 1);
     }
 
     #[test]
-    fn worker_waits_for_netup() {
-        let r = rig("netup", queued(), WIFI_WAIT, FakeHub::default());
-        r.send(OFFLINE);
+    fn no_network_asks_wifi_then_syncs_on_netup() {
+        let r = rig("netup", queued(), WIFI_WAIT, offline_hub());
+        r.send(AUTO);
         r.send(Command::NetUp);
-        let (notices, state, _, _dir) = r.finish();
+        let (notices, state, hub, _dir) = r.finish();
+        assert_eq!(hub.sent.lock().unwrap().len(), 2);
         assert_eq!(notices[1], Notice::WantWifi(true));
         assert_eq!(notices.last(), Some(&Notice::WantWifi(false)));
         assert_eq!(
             statuses(&notices),
-            vec![StatusLine::Syncing, downloading(0, 2), downloading(2, 2), synced()]
+            vec![
+                StatusLine::Syncing(None),
+                StatusLine::Connecting(None),
+                StatusLine::Syncing(None),
+                downloading(0, 2),
+                downloading(2, 2),
+                synced()
+            ]
         );
         assert!(state.queue.is_empty());
+    }
+
+    #[test]
+    fn no_network_without_right_to_ask_ends_at_once() {
+        let r = rig("no-right", queued(), WIFI_WAIT, offline_hub());
+        r.send(AUTO_NO_WIFI);
+        let (notices, ..) = r.finish();
+        assert!(!asked_wifi(&notices));
+        assert_eq!(
+            statuses(&notices),
+            vec![StatusLine::Syncing(None), StatusLine::Offline(1)]
+        );
+    }
+
+    #[test]
+    fn server_error_does_not_ask_wifi() {
+        let hub = FakeHub::default();
+        hub.replies.lock().unwrap().push_back(Err(HubError::Unreachable));
+        let r = rig("server-error", queued(), WIFI_WAIT, hub);
+        r.send(AUTO);
+        let (notices, ..) = r.finish();
+        assert!(!asked_wifi(&notices));
+        assert_eq!(
+            statuses(&notices),
+            vec![StatusLine::Syncing(None), StatusLine::Unreachable]
+        );
+    }
+
+    #[test]
+    fn second_no_network_is_unreachable() {
+        let r = rig("second", queued(), WIFI_WAIT, offline_hub_n(2));
+        r.send(AUTO);
+        r.send(Command::NetUp);
+        let (notices, ..) = r.finish();
+        assert_eq!(
+            statuses(&notices),
+            vec![
+                StatusLine::Syncing(None),
+                StatusLine::Connecting(None),
+                StatusLine::Syncing(None),
+                StatusLine::Unreachable
+            ]
+        );
+        assert_eq!(notices.last(), Some(&Notice::WantWifi(false)));
     }
 
     #[test]
@@ -863,8 +1102,8 @@ mod tests {
         let hub = FakeHub::default();
         hub.cut.lock().unwrap().insert("v2".into());
         let r = rig("refetch", ClientState::default(), WIFI_WAIT, hub);
-        r.send(ONLINE);
-        r.send(ONLINE);
+        r.send(AUTO);
+        r.send(AUTO);
         let (notices, _, hub, dir) = r.finish();
 
         let sent = hub.sent.lock().unwrap().clone();
@@ -895,14 +1134,14 @@ mod tests {
         let hub = FakeHub::default();
         hub.cut.lock().unwrap().insert("v2".into());
         let r = rig("cut", ClientState::default(), WIFI_WAIT, hub);
-        r.send(ONLINE);
+        r.send(AUTO);
         let (notices, _, _, dir) = r.finish();
         assert!(dir.join("d1-v1.epub").exists());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no .part, no d2");
         // Failures count as done.
         assert_eq!(
             statuses(&notices),
-            vec![StatusLine::Syncing, downloading(0, 2), downloading(2, 2), synced()]
+            vec![StatusLine::Syncing(None), downloading(0, 2), downloading(2, 2), synced()]
         );
     }
 
@@ -925,10 +1164,10 @@ mod tests {
             Duration::from_millis(20),
             hub,
         );
-        r.send(ONLINE);
+        r.send(AUTO);
         entered.recv().unwrap();
-        // The latest online wins: one more pass, without asking for Wi-Fi.
-        for c in [OFFLINE, OFFLINE, ONLINE] {
+        // Coalesced into one more pass.
+        for c in [AUTO, MANUAL, AUTO] {
             r.send(c);
         }
         release.send(()).unwrap();
@@ -936,7 +1175,7 @@ mod tests {
         drop(release);
         let (notices, _, hub, _dir) = r.finish();
         assert_eq!(hub.sent.lock().unwrap().len(), 2);
-        assert!(!notices.iter().any(|n| matches!(n, Notice::WantWifi(_))));
+        assert!(!asked_wifi(&notices));
     }
 
     #[test]
@@ -949,7 +1188,7 @@ mod tests {
         let r = rig("snapshot", s, WIFI_WAIT, hub);
         fs::copy(ARTICLE, r.dir.join("d-v1.epub")).unwrap();
         r.send(Command::Snapshot(native(LocalStatus::Reading, Some(900))));
-        r.send(ONLINE);
+        r.send(AUTO);
         entered.recv().unwrap();
         let in_flight = r.hub.sent.lock().unwrap()[0].updates[0].id.clone();
         let reply = manifest(vec![doc(
@@ -980,7 +1219,7 @@ mod tests {
     fn document_opened_during_sync_is_deferred() {
         let (hub, entered, release) = gated();
         let r = rig("opened", ClientState::default(), WIFI_WAIT, hub);
-        r.send(ONLINE);
+        r.send(AUTO);
         entered.recv().unwrap();
         *r.open.lock().unwrap() = Some("d2".into());
         release.send(()).unwrap();
@@ -1002,9 +1241,88 @@ mod tests {
             FakeHub::default(),
         );
         *r.open.lock().unwrap() = Some("d2".into());
-        r.send(ONLINE);
+        r.send(AUTO);
         let (_, _, _, dir) = r.finish();
         assert!(dir.join("d1-v1.epub").exists());
         assert!(!dir.join("d2-v2.epub").exists());
+    }
+
+    /// Shows the elapsed time from the start, refreshed every 10 ms.
+    fn ticking() -> Timing {
+        Timing {
+            show_after: Duration::ZERO,
+            tick: Duration::from_millis(10),
+            ..Timing::default()
+        }
+    }
+
+    #[test]
+    fn quick_sync_shows_no_elapsed() {
+        let r = rig_timing("quick", ClientState::default(), FakeHub::default(), Timing::default());
+        r.send(AUTO);
+        let (notices, ..) = r.finish();
+        assert_eq!(
+            statuses(&notices),
+            vec![StatusLine::Syncing(None), downloading(0, 2), downloading(2, 2), synced()]
+        );
+    }
+
+    #[test]
+    fn long_request_shows_elapsed() {
+        let (hub, entered, release) = gated();
+        let r = rig_timing("long", ClientState::default(), hub, ticking());
+        r.send(AUTO);
+        entered.recv().unwrap();
+        thread::sleep(Duration::from_millis(50));
+        release.send(()).unwrap();
+        drop(release);
+        let (notices, ..) = r.finish();
+        let s = statuses(&notices);
+        assert!(s.iter().any(|s| matches!(s, StatusLine::Syncing(Some(_)))), "{s:?}");
+        assert_eq!(s.last(), Some(&synced()));
+        let first_download = s.iter().position(|s| matches!(s, StatusLine::Downloading { .. }));
+        assert!(
+            s[first_download.unwrap()..]
+                .iter()
+                .all(|s| !matches!(s, StatusLine::Syncing(Some(_)))),
+            "{s:?}"
+        );
+    }
+
+    #[test]
+    fn wifi_wait_shows_connecting_elapsed() {
+        let timing = Timing { wifi_wait: Duration::from_millis(50), ..ticking() };
+        let r = rig_timing("connecting", queued(), offline_hub(), timing);
+        r.send(AUTO);
+        // The sender stays alive: only the bounded wait can end the pass.
+        let mut notices = vec![];
+        while notices.last() != Some(&Notice::WantWifi(false)) {
+            let n = r.notices.recv_timeout(Duration::from_secs(5));
+            notices.push(n.expect("the Wi-Fi wait is bounded"));
+        }
+        let s = statuses(&notices);
+        let connecting = s.iter().position(|s| *s == StatusLine::Connecting(None));
+        assert!(
+            s[connecting.expect("Connecting(None)")..]
+                .iter()
+                .any(|s| matches!(s, StatusLine::Connecting(Some(_)))),
+            "{s:?}"
+        );
+        assert_eq!(s.last(), Some(&StatusLine::Offline(1)));
+    }
+
+    #[test]
+    fn dropped_ticker_stops_publishing() {
+        let (tx, rx) = mpsc::channel();
+        let notify = Arc::new(move |n| {
+            let _ = tx.send(n);
+        });
+        let ticker = Ticker::start(Instant::now(), ticking(), notify);
+        rx.recv_timeout(Duration::from_secs(5)).expect("ticks");
+        // What a panic unwinding through `sync` does.
+        drop(ticker);
+        while rx.try_recv().is_ok() {}
+        // The thread is joined: the sender it held is gone.
+        assert_eq!(rx.recv_timeout(Duration::from_millis(50)), Err(mpsc::RecvTimeoutError::Disconnected));
     }
 }

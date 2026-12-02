@@ -143,7 +143,7 @@ impl Device {
     }
 
     fn sync(&self) -> (Plan, Reply) {
-        self.tx.send(Command::Sync { online: true }).unwrap();
+        self.tx.send(Command::Sync { manual: true, may_ask_wifi: true }).unwrap();
         loop {
             match self
                 .rx
