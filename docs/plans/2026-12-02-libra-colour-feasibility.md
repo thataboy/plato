@@ -1,6 +1,6 @@
 # reader-kobo on the Kobo Libra Colour: feasibility study
 
-Status: study accepted; phase 1 (install and smoke test) under way, see "Phases". Date: 2026-12-02.
+Status: study accepted; phase 1 done, follow-ups in "Handoff". Date: 2026-12-02.
 
 Goal: run reader-kobo (this Plato fork, synced with reader-hub) on Gabriel's new Kobo Libra Colour,
 next to the Libra H₂O it already runs on.
@@ -186,35 +186,51 @@ Total for a 4.x device: about **2.5 to 5 days**, most of it testing.
 2. **Fixes** (one PR each): change 3 first (#39, draft), then 2 (#40 first logs the data), then 4.
 3. **Docs** (change 5).
 
-## Handoff (2026-12-02, about 22:15)
+## Handoff (2026-12-02, evening)
 
-State:
-- Second smoke test done: three real sleeps on battery (`Went to sleep` / `Woke up`), and the guard
-  deferred sleep on a charger with `battery: Some(Charging)`. Not tested: unplugging while
-  deferred, which should put the device to sleep. #39 (guard) is ready for review.
-- Wi-Fi level: with `wlan_drv_gen4m`, the quality column of `/proc/net/wireless` is always `0`, and
-  the level column holds the dBm as an unsigned byte (`209.`–`220.`, that is −47 to −36 dBm,
-  matching `wpa_cli signal_poll` `RSSI=-47`…`-36`; Nickel showed 4 bars). Fix for change 2, on
-  branch `mtk-wifi-signal` (#40, stacked on #39): in `signal_level` (`crates/core/src/wifi.rs`),
-  when the quality is 0, read the level column (subtract 256 above 127) and map dBm to 1..=3, with
-  a test built from these lines. Also skip the `insmod` calls in `scripts/wifi-enable.sh`'s `wmt`
-  path when the modules are already loaded. Then build (`tools/kobo-build.sh`) and copy
-  `dist/plato` alone to the Colour's `.adds/reader-kobo/` at the next USB share.
-- Nickel indexed reader-kobo's SVG icons. Fixed on 2026-12-02 with Gabriel's go: the `.adds/`
-  rows were removed from `content` (132) and `volume_shortcovers` (66) in `KoboReader.sqlite`, and
-  the H₂O's `ExcludeSyncFolders` line was added under `[FeatureSettings]`. Backups:
+Done:
+- #38 (this study) and #39 (MTK sleep guard) merged into `main`. On the Colour: three real sleeps
+  on battery, and the guard deferring sleep on a charger (`battery: Some(Charging)`). Not tested:
+  unplugging while deferred, which should put the device to sleep.
+- #40 (change 2), merged into `main` as `1618f8e`: with `wlan_drv_gen4m` the quality column of
+  `/proc/net/wireless` is always 0 and the level column is the dBm as an unsigned byte (`209.` =
+  −47 dBm = `wpa_cli` RSSI; Nickel showed 4 bars where Plato showed 1). `signal_level` now puts that
+  dBm on the 0..70 quality scale (dBm + 110); `wifi-enable.sh` no longer reloads loaded modules;
+  `info.log` gets the raw readings once per connection.
+- Nickel had indexed reader-kobo's SVG icons: with Gabriel's go, the `.adds/` rows were removed
+  from `content` (132) and `volume_shortcovers` (66) in `KoboReader.sqlite`, and the H₂O's
+  `ExcludeSyncFolders` line added under `[FeatureSettings]`. Backups:
   `~/.local/share/kobo-backups/libra-colour-2026-12-02/`.
-- Branches: `libra-colour-study` (#38, this study), `mtk-sleep-guard` (#39), `mtk-wifi-signal`
-  (#40), all in the worktree `.claude/worktrees/kobo-colour`.
+
+Open:
+1. **Check #40 on the Colour.** Installed on 2026-12-02 around 22:40: `dist/plato` and
+   `dist/scripts/wifi-enable.sh` built from `mtk-wifi-signal` at `a056892` (same code as the merged `1618f8e`), copied to the Colour's
+   `.adds/reader-kobo/` (identical, checked with `cmp`). At the next USB share, check in
+   `info.log`: the `wifi: … signal:` line, no more `insmod … File exists`, and ask Gabriel whether
+   the bars now match Nickel's. If one module still shows « File exists », its loaded name differs from its file
+   name (`cat /proc/modules` would tell).
+2. **Change 4, colour trial**: the Colour's `Settings.toml` already has `epub` and `pdf` in
+   `dithered-kinds`, so EPUB/PDF use the colour waveforms. Ask Gabriel to compare a Readeck
+   article with images and a PDF against `cbz`/images (toggle with the bottom-right gesture,
+   `toggle-dithered`): colour rendering, ghosting, text sharpness, page-turn speed. Then decide the
+   default for `dithered-kinds` on colour devices, and whether the home screen thumbnails should be
+   dithered. Greys stay the default for reader-kobo's own UI (decision 2).
+3. **Change 5, docs**: README (supported devices: Libra H₂O and Libra Colour; MTK notes:
+   no sleep while charging, `ExcludeSyncFolders` so Nickel ignores `.adds/`), the first-slice spec's
+   constraints (two Kobos, MTK), and install step « add `ExcludeSyncFolders` » in the README.
+4. Later: offer the sleep guard upstream (decision 6), after a few weeks on the Colour.
 
 Rules that still hold: identify the Colour by model 390 in `.kobo/version` before any write (the
-H₂O, model 384, is often mounted too and must not be touched); write to a device only with
-Gabriel's go, relayed by the chef; report to the chef.
+H₂O, model 384, is often mounted too and must not be touched, and another session tidies it);
+write to a device only with Gabriel's go, relayed by the chef; report to the chef. Host tests need
+`tools/dev-env.sh` again after a `tools/kobo-build.sh` (the Kobo build replaces the host MuPDF
+libs).
 
 Not to redo: the hardware study, the firmware check (4.46), the reader-hub token
-(`~/.config/reader-hub/libra-colour.token`), the NickelMenu install.
+(`~/.config/reader-hub/libra-colour.token`), the NickelMenu install (v0.6.0), the signal diagnosis.
 
-Next after #40: change 4 (look at EPUB/PDF with `dithered-kinds` on the Colour), change 5 (docs).
+Worktree: `.claude/worktrees/kobo-colour` (branches `mtk-wifi-signal` for #40,
+`libra-colour-handoff` for this update).
 
 ## Decisions (Gabriel, 2026-12-02)
 
