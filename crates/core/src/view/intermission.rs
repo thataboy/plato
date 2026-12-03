@@ -1,10 +1,10 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use crate::device::CURRENT_DEVICE;
 use crate::document::{Location, open};
 use crate::geom::Rectangle;
 use crate::font::{Fonts, font_from_style, DISPLAY_STYLE};
 use super::{View, Event, Hub, Bus, Id, ID_FEEDER, RenderQueue};
-use crate::framebuffer::Framebuffer;
+use crate::framebuffer::{Framebuffer, Pixmap};
 use crate::settings::{IntermKind, LOGO_SPECIAL_PATH, COVER_SPECIAL_PATH};
 use crate::metadata::{SortMethod, BookQuery, sort};
 use crate::color::{TEXT_NORMAL, TEXT_INVERTED_HARD};
@@ -117,6 +117,29 @@ impl Intermission {
     }
 }
 
+const LIGHT_LOGO: &str = "icons/reader-hub.svg";
+const DARK_LOGO: &str = "icons/reader-hub-dark.svg";
+
+/// The logo is drawn in its true colours, so its variant follows the background the screen
+/// shows: black when power off draws white on black, or when night mode inverts the white.
+/// Each SVG carries its own background, which fills the corners of the rounded square.
+fn logo_path(halt: bool, inverted: bool) -> &'static str {
+    if halt != inverted {
+        DARK_LOGO
+    } else {
+        LIGHT_LOGO
+    }
+}
+
+/// The logo, `side` pixels wide. A missing file leaves the text alone on the screen.
+/// `side` is whole: a fractional edge would leave a white line around the dark logo.
+fn logo_pixmap(path: impl AsRef<Path>, side: u32, samples: usize) -> Option<Pixmap> {
+    let mut doc = open(path)?;
+    let (width, height) = doc.dims(0)?;
+    let scale = side as f32 / width.max(height);
+    doc.pixmap(Location::Exact(0), scale, samples).map(|(pixmap, _)| pixmap)
+}
+
 /// The sleep screen keeps the input from the views beneath, but lets the background updates
 /// through: dropped, they would leave a stale screen at wake-up, which only redraws.
 fn captures(evt: &Event) -> bool {
@@ -146,6 +169,9 @@ impl View for Intermission {
                 let max_width = self.rect.width() as i32 - 3 * padding;
                 let mut plan = font.plan(text, None, None);
 
+                // The logo's size and place, from the nominal font: the same under every text.
+                let x_height = font.x_heights.0 as i32;
+
                 if plan.width > max_width {
                     let scale = max_width as f32 / plan.width as f32;
                     let size = (scale * DISPLAY_STYLE.size as f32) as u32;
@@ -153,22 +179,23 @@ impl View for Intermission {
                     plan = font.plan(text, None, None);
                 }
 
-                let x_height = font.x_heights.0 as i32;
-
                 let dx = (self.rect.width() as i32 - plan.width) / 2;
                 let dy = (self.rect.height() as i32) / 3;
 
                 font.render(fb, scheme[1], &plan, pt!(dx, dy));
 
-                let mut doc = open("icons/dodecahedron.svg").unwrap();
-                let (width, height) = doc.dims(0).unwrap();
-                let scale = (plan.width as f32 / width.max(height) as f32) / 4.0;
-                let (pixmap, _) = doc.pixmap(Location::Exact(0), scale, 1).unwrap();
-                let dx = (self.rect.width() as i32 - pixmap.width as i32) / 2;
-                let dy = dy + 2 * x_height;
-                let pt = self.rect.min + pt!(dx, dy);
+                let path = logo_path(self.halt, fb.inverted());
+                let side = 4 * padding as u32 / 5;
+                if let Some(pixmap) = logo_pixmap(path, side, CURRENT_DEVICE.color_samples()) {
+                    let dx = (self.rect.width() as i32 - pixmap.width as i32) / 2;
+                    let dy = dy + 2 * x_height;
+                    let pt = self.rect.min + pt!(dx, dy);
 
-                fb.draw_blended_pixmap(&pixmap, pt, scheme[1]);
+                    fb.draw_pixmap(&pixmap, pt);
+                    if fb.inverted() {
+                        fb.invert_region(&(pixmap.rect() + pt));
+                    }
+                }
             },
             Message::Image(ref path) => {
                 if let Some(mut doc) = open(path) {
@@ -246,5 +273,33 @@ mod tests {
         assert!(!captures(&Event::WifiChanged));
         assert!(!captures(&Event::ReaderHub(Notice::Status(StatusLine::Unreachable))));
         assert!(captures(&Event::Gesture(GestureEvent::Tap(pt!(0, 0)))));
+    }
+
+    #[test]
+    fn the_logo_matches_the_background_seen_on_screen() {
+        assert_eq!(logo_path(false, false), LIGHT_LOGO);
+        assert_eq!(logo_path(true, false), DARK_LOGO);
+        assert_eq!(logo_path(false, true), DARK_LOGO);
+        assert_eq!(logo_path(true, true), LIGHT_LOGO);
+    }
+
+    #[test]
+    fn the_logo_fills_whole_pixels_up_to_its_edge() {
+        for (path, background) in [(LIGHT_LOGO, 255), (DARK_LOGO, 0)] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(path);
+            for side in [37, 101, 131] {
+                let pixmap = logo_pixmap(&path, side, 1).expect("logo renders");
+                assert_eq!((pixmap.width, pixmap.height), (side, side), "{}", path.display());
+                // The bottom-right corner is where a fractional side leaves its line.
+                assert_eq!(pixmap.get_pixel(side - 1, side - 1).gray(), background, "{} corner", path.display());
+                let edge = pixmap.get_pixel(side - 1, side / 2).gray();
+                assert!(edge != 255 && edge != 0, "{} edge {}", path.display(), edge);
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_logo_gives_no_pixmap() {
+        assert!(logo_pixmap("icons/missing.svg", 131, 1).is_none());
     }
 }

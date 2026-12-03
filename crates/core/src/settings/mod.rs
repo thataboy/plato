@@ -75,9 +75,9 @@ pub enum IntermKind {
 impl IntermKind {
     pub fn text(&self) -> &str {
         match self {
-            IntermKind::Suspend => "Sleeping",
-            IntermKind::PowerOff => "Powered off",
-            IntermKind::Share => "Shared",
+            IntermKind::Suspend => "En veille",
+            IntermKind::PowerOff => "Éteint",
+            IntermKind::Share => "Partage USB",
         }
     }
 }

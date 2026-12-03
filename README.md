@@ -10,6 +10,7 @@ What reader-kobo adds to thataboy's Plato:
 - Fixed-length progress bars in the library, the list kept on its page after a sync, a French AZERTY keyboard layout.
 - Frontlight gestures: a tap in the bottom-left corner toggles the light in the reader; a vertical swipe on the left or right 12 mm edge adjusts the intensity (left) or the warmth (right, premixed frontlights only) in the reader and on the home book list, in KOReader-style steps, with the level shown in a notification.
 - Image viewer: in EPUB and HTML books, a tap and hold on an image shows it full screen (KOReader-style), turned with the device as the rotation lock allows; a tap, swipe or page button closes it, and the book takes the device's new orientation.
+- Sleep, USB share and power-off screens in French (« En veille », « Partage USB », « Éteint »), with the reader-hub logo under the text (`logo:`, and the fallback of `cover:` and image folders), instead of Plato's dodecahedron: in colour on colour screens, grey otherwise, the same size under every text (`icons/reader-hub.svg`, `icons/reader-hub-dark.svg` on black).
 - A fix for a layout panic on zero-width blocks (proposed upstream).
 - Development tools: an emulator driven through a control socket (`tools/emu`), end-to-end scenarios against a real local stack (`tools/e2e/run.py`, stack in reader-hub's `dev/stack`), and the Kobo build (`tools/kobo-build.sh`).
 
