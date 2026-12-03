@@ -1248,12 +1248,14 @@ impl Engine {
                                         }
                                     });
 
+                                    let after_image = start_index + i == 0 && index > 0 && inlines[index-1].is_inline_image();
+
                                     let has_more = text[start_index+i..].chars().any(|c| !c.is_xml_whitespace()) ||
-                                                   inlines[index+1..].iter().any(|m| m.text().map_or(false,
+                                                   inlines[index+1..].iter().any(|m| m.is_inline_image() || m.text().map_or(false,
                                                                                       |text| text.chars().any(|c| !c.is_xml_whitespace())));
 
                                     if !style.retain_whitespace && c.is_xml_whitespace() &&
-                                        (last_c.map(|c| c.is_xml_whitespace()) != Some(false) || !has_more) {
+                                        ((last_c.map(|c| c.is_xml_whitespace()) != Some(false) && !after_image) || !has_more) {
                                             start_index += chunk.len();
                                             continue;
                                     }
@@ -2424,6 +2426,26 @@ mod tests {
         assert!(!pages.is_empty());
         let (_, pages) = layout("<p>Text</p><p>Next</p>", "p:first-child {width:0;}", 200, 0);
         assert_eq!(texts(&pages).last().map(|t| t.text.as_str()), Some("Next"));
+    }
+
+    #[test]
+    fn spaces_between_inline_images_are_line_breaks() {
+        let images = |pages: &[Page]| -> Vec<Rectangle> {
+            pages.iter().flatten().filter_map(|c| match c { DrawCommand::Image(i) => Some(i.rect), _ => None }).collect()
+        };
+        for markup in ["<p><img src='cap.svg'/> <img src='cap.svg'/></p>",
+                       "<div><p>Intro</p>\n<img src='cap.svg'/>\n<img src='cap.svg'/>\n<p>End</p></div>"] {
+            let (_, pages) = layout(markup, "img {width:60%;}", 1000, 0);
+            let rects = images(&pages);
+            assert_eq!(rects.len(), 2, "{markup}");
+            assert!(rects[1].min.y >= rects[0].max.y, "{markup}: {rects:?}");
+        }
+        let (_, pages) = layout("<p>Before <img src='cap.svg'/> after</p>", "img {width:90%;}", 1000, 0);
+        let rects = images(&pages);
+        assert_eq!(rects.len(), 1);
+        let text = texts(&pages);
+        assert_eq!(text.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), ["Before", "after"]);
+        assert!(text[1].rect.min.x > rects[0].max.x || text[1].rect.min.y >= rects[0].max.y, "{:?} {:?}", rects[0], text[1].rect);
     }
 
     #[test]

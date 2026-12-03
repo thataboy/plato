@@ -274,6 +274,12 @@ impl InlineMaterial {
             _ => None,
         }
     }
+
+    /// An image that sits on the line like a word: a space beside it is a break opportunity.
+    pub fn is_inline_image(&self) -> bool {
+        matches!(self, InlineMaterial::Image(ImageMaterial { style, .. })
+                 if style.display != Display::Block && style.float.is_none())
+    }
 }
 
 #[derive(Debug, Clone)]
