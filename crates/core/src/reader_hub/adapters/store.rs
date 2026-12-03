@@ -16,9 +16,14 @@ impl StateStore for JsonFileStore {
     /// The default state when the file is missing or unreadable; an unreadable file is kept
     /// aside as `<name>.bad`, not overwritten by the next save.
     fn load(&self) -> ClientState {
-        let Ok(bytes) = fs::read(&self.path) else {
-            return ClientState::default();
+        let bytes = match fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                eprintln!("reader-hub: can't read the state file ({e}): starting from scratch");
+                return ClientState::default();
+            }
         };
+        eprintln!("reader-hub: state loaded, {} bytes", bytes.len());
         serde_json::from_slice(&bytes).unwrap_or_else(|e| {
             let mut bad = self.path.as_os_str().to_owned();
             bad.push(".bad");
@@ -39,15 +44,23 @@ impl StateStore for JsonFileStore {
     fn save(&self, state: &ClientState) -> io::Result<()> {
         let mut tmp = self.path.as_os_str().to_owned();
         tmp.push(".tmp");
-        let write = || -> io::Result<()> {
+        let write = || -> io::Result<usize> {
+            let bytes = serde_json::to_vec(state)?;
             let mut f = fs::File::create(&tmp)?;
-            f.write_all(&serde_json::to_vec(state)?)?;
+            f.write_all(&bytes)?;
             f.sync_all()?;
-            fs::rename(&tmp, &self.path)
+            fs::rename(&tmp, &self.path)?;
+            Ok(bytes.len())
         };
-        write().inspect_err(|_| {
+        let len = write().inspect_err(|_| {
             let _ = fs::remove_file(&tmp);
-        })
+        })?;
+        // The last line before a crash tells whether the file on disk should be whole.
+        eprintln!(
+            "reader-hub: {} state saved, {len} bytes",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+        );
+        Ok(())
     }
 }
 

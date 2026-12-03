@@ -12,7 +12,7 @@ LAUNCHER = Path(__file__).resolve().parents[1] / "plato.sh"
 
 
 class RestartTests(unittest.TestCase):
-    def run_launcher(self, actions, stale=False, swap=False, usb_status=0):
+    def run_launcher(self, actions, stale=False, swap=False, usb_status=0, log=False):
         with tempfile.TemporaryDirectory(prefix="plato-restart-") as directory:
             root = Path(directory)
             old, new = root / "old", root / "new"
@@ -105,6 +105,8 @@ raise SystemExit(status)
                 env["TEST_SWAP"] = "1"
             launch = 'cd / && exec /bin/sh -c ' + shlex.quote(script) + ' plato-supervisor "$WORKDIR" "$ORIG_BPP"'
             subprocess.run(["sh", "-c", launch], cwd=old, env=env, check=True, timeout=10)
+            if log:
+                return (old / "info.log").read_text().splitlines()
             return (root / "trace").read_text().splitlines()
 
     def test_restart_then_quit(self):
@@ -113,6 +115,14 @@ raise SystemExit(status)
 
     def test_crash_does_not_restart(self):
         self.assertEqual(self.run_launcher(["crash"]), ["plato:old", "nickel"])
+
+    def test_start_and_exit_are_logged(self):
+        lines = self.run_launcher(["restart", "crash"], log=True)
+        self.assertEqual(len(lines), 4)
+        for line, end in zip(lines, (" s", "status 0", " s", "status 1")):
+            self.assertTrue(line.startswith("plato-supervisor: "), line)
+            self.assertTrue(line.endswith(end), line)
+        self.assertRegex(lines[0], r" starting Plato, uptime [0-9.]+ s$")
 
     def test_stale_request_does_not_restart(self):
         self.assertEqual(self.run_launcher(["quit"], stale=True), ["plato:old", "nickel"])

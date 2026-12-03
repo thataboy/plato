@@ -187,7 +187,9 @@ Total for a 4.x device: about **2.5 to 5 days**, most of it testing.
      driver's `/proc/net/wireless` line and `wpa_cli signal_poll` once per connection to fix the
      mapping (change 2). `wifi-enable.sh` re-runs `insmod` on loaded modules (« File exists »):
      harmless, to tidy in change 2.
-   - One unexplained Plato restart around 21:56, with no error in `info.log`.
+   - One Plato restart around 21:56, with no error in `info.log`: likely not a crash. Only 25 s
+     separate the last line (21:55:42) from the new start (21:56:07), too short for a reboot or
+     for Nickel then a relaunch from NickelMenu: a requested restart (`/tmp/plato_restart`).
    - Installed since: the binary of #40 (on top of the final #39), nothing else changed.
    - Next: real sleep on battery (wait 30 s before waking, three times), sleep on a charger then
      unplug (must go to sleep), Wi-Fi on where Nickel showed full bars, then `info.log`.
@@ -236,6 +238,43 @@ Not to redo: the hardware study, the firmware check (4.46), the reader-hub token
 (`~/.config/reader-hub/libra-colour.token`), the NickelMenu install (v0.6.0), the signal diagnosis.
 
 Worktree: `.claude/worktrees/kobo-colour-2` (branch `libra-colour-dithering-decision` for change 4).
+
+## Spontaneous reboot (2026-12-02, ~23:50)
+
+What happened: on battery, a Readeck article closed at about 23:49:30 (the state file's time;
+that build logged no saves), then three sleeps
+the kernel refused (`sh: write error: Operation not permitted`, 23:49:46, 23:50:04, 23:50:23; on
+the Colour that is the e-ink driver `hwtcon` still busy, KOReader #12787), a wake at 23:50:27, and
+nothing more in `info.log`. Gabriel saw a sudden full restart with the « kobo by Fnac » splash,
+without holding the power button. Plato relaunched at 23:56:48 found an empty
+`.reader-hub-state.json` and downloaded the whole library again.
+
+Established:
+- The device restarted, not just Plato: Gabriel saw the boot splash, and a crash of Plato alone
+  can't empty the state file, written to a temporary file, synced, then renamed.
+- The state file was whole on disk: each `suspend.sh` runs `sync` first.
+
+Likely, not proved: its 0 bytes with its 23:49:30 time are what `fsck.fat` leaves when it
+truncates a file whose clusters it found damaged, so something wrote to the volume after 23:50:27
+and the reset caught it unsynced. No `FSCK*.REC`, `.tmp` or `.part` left (`fsck.fat -a` truncates
+without saving).
+
+Also established:
+- Not the known MTK hang when sleeping on a charger (#39): it was not plugged in.
+- Refused sleeps alone don't restart the device: KOReader sees them in loops on the Colour.
+- The device booted at about 23:56:20: on 2026-12-03 at 09:06:19 the first #48 start line gave an
+  uptime of 32 999.98 s. The kernel kept running, or hung, for up to ~6 minutes after the last
+  line before restarting, which fits a hang then the watchdog.
+
+Open: what crashed the kernel (likely around the aborted suspends, `hwtcon` or the MediaTek Wi-Fi
+driver, then the watchdog). Nothing in `info.log` can tell. Fixed meanwhile: a lost state no longer
+refetches the files on disk (#47). For the next time (#48): Plato start and exit lines with the
+uptime (a start with no exit before it is a restart of the device), the state file size at each load
+and save, the kernel log at the first refused sleep, and once per boot the kernel command line,
+the reset-related kernel lines and any new kernel log kept from before the boot (pstore,
+`last_kmsg`) with its crash markers, copied to `.adds/reader-kobo/crash/`. Such a log may hold the
+previous boot's log after a clean restart too: the markers (panic, oops, watchdog) tell. Whether the Colour keeps such a log is unknown until it
+reboots again.
 
 ## Decisions (Gabriel, 2026-12-02)
 
