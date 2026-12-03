@@ -35,7 +35,7 @@ One binary for both devices, each with its own reader-hub device token:
    ```
 
    Nickel then ignores dot folders at the root (`.adds/` included, `.kobo*` and `.adobe*` excepted) and dot files in sub-folders: books kept in a hidden folder no longer show in Nickel.
-2. Build the package (see [doc/BUILD.md](doc/BUILD.md), `tools/kobo-build.sh`) and copy the contents of `dist/` to `/mnt/onboard/.adds/reader-kobo/` on the e-reader.
+2. Take the package `reader-kobo-<version>-kobo.zip` of the latest [release](https://github.com/Crocmagnon/reader-kobo/releases) (or build it, see [doc/BUILD.md](doc/BUILD.md), `tools/kobo-build.sh`) and copy its contents (or those of `dist/`) to `/mnt/onboard/.adds/reader-kobo/` on the e-reader.
 3. With [NickelMenu](https://pgaskin.net/NickelMenu/), create `/mnt/onboard/.adds/nm/reader-hub` with the line from `contrib/nickelmenu-reader-hub`:
 
    ```

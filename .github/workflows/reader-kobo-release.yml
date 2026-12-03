@@ -1,0 +1,175 @@
+name: reader-kobo release
+
+# A push of a tag kobo-YYYY.M.N builds the Kobo package and publishes a release with
+# reader-kobo-<version>-kobo.zip and SHA256SUMS; reader-hub offers it to the e-readers.
+# Releases are immutable: the release is created as a draft, filled, then published.
+# A manual run (dry run) builds main and leaves a draft only, which creates no tag; delete it
+# by hand afterwards. A pull request that touches the build only builds.
+# The build runs third-party code with a read-only token; only the release job, which runs no
+# build code, can write.
+# See doc/BUILD.md, "Releases".
+
+on:
+  push:
+    tags: ['kobo-*']
+  pull_request:
+    paths:
+      - '.github/workflows/reader-kobo-release.yml'
+      - 'build.sh'
+      - 'dist.sh'
+      - 'download.sh'
+      - 'tools/kobo-build.sh'
+      - 'tools/release_check.py'
+      - 'thirdparty/download.sh'
+      - 'mupdf_wrapper/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/**'
+      - 'crates/*/Cargo.toml'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version (YYYY.M.N) of the draft release built from main'
+        required: true
+
+# Releases run one at a time, so that the last published is the newest (--latest). GitHub keeps
+# only one pending run per group: push one tag, wait for its release, then the next.
+concurrency:
+  group: reader-kobo-release-${{ github.event_name == 'pull_request' && github.ref || 'release' }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  # koxtoolchain kobov4 (GCC 14, glibc 2.19 sysroot), the one the local builds use.
+  KOX_URL: https://github.com/koreader/koxtoolchain/releases/download/2026.08/kobov4.tar.zst
+  KOX_SHA256: 42baff346352f1e31de427245adcab39d85be4ba935b72da1605d09e4a15a8ef
+  # Plato's release: prebuilt libs, bin/, resources/ and hyphenation patterns (download.sh).
+  PLATO_ZIP_SHA256: d89b828ff02ae2c835e14476be58b5475c612310a101dae00ad367935cece8cb
+  RUST_VERSION: 1.99.1
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      sha: ${{ steps.version.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && 'main' || github.ref }}
+          fetch-depth: 0  # origin/main, for the ancestry check
+          persist-credentials: false
+
+      - name: Check the version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          case "$GITHUB_EVENT_NAME" in
+            push)
+              version="${GITHUB_REF_NAME#kobo-}"
+              git merge-base --is-ancestor HEAD origin/main ||
+                { echo "tag $GITHUB_REF_NAME is not on origin/main"; exit 1; }
+              ;;
+            workflow_dispatch) version="$INPUT_VERSION" ;;
+            # A PR build is never released; below every release, so a device trying it is
+            # still offered the next one.
+            *) version="0.0.$GITHUB_RUN_NUMBER" ;;
+          esac
+          if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
+            err="$RUNNER_TEMP/gh-err.txt"
+            if ! latest="$(gh release list --exclude-drafts --json tagName -q '[.[].tagName | select(startswith("kobo-"))][0] // ""' 2>"$err")"; then
+              cat "$err"; exit 1
+            fi
+            echo "version $version, latest release '${latest}'"
+            python3 tools/release_check.py version "$version" "$latest"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Install the toolchains
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends patchelf zstd jq wget unzip pkg-config
+          tc="$RUNNER_TEMP/kobo-tc"
+          mkdir -p "$tc/tcbin"
+          wget -q -O "$tc/kobov4.tar.zst" "$KOX_URL"
+          echo "$KOX_SHA256  $tc/kobov4.tar.zst" | sha256sum -c -
+          tar -C "$tc" --zstd -xf "$tc/kobov4.tar.zst"
+          for f in "$tc"/x-tools/arm-kobov4-linux-gnueabihf/bin/arm-kobov4-linux-gnueabihf-*; do
+            ln -s "$f" "$tc/tcbin/arm-linux-gnueabihf-${f##*/arm-kobov4-linux-gnueabihf-}"
+          done
+          echo "KOBO_TC_BIN=$tc/tcbin" >> "$GITHUB_ENV"
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target arm-unknown-linux-gnueabihf
+          rustup default "$RUST_VERSION"
+
+      - name: Fetch Plato's release
+        run: |
+          set -euo pipefail
+          version="$(cargo pkgid -p plato | cut -d '#' -f 2)"
+          wget -q "https://github.com/baskerville/plato/releases/download/${version}/plato-${version}.zip"
+          echo "$PLATO_ZIP_SHA256  plato-${version}.zip" | sha256sum -c -
+
+      - name: Build
+        env:
+          READER_KOBO_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          ./tools/kobo-build.sh
+          python3 tools/release_check.py dist dist "$READER_KOBO_VERSION"
+          mkdir release
+          (cd dist && zip -qr -X "../release/reader-kobo-${READER_KOBO_VERSION}-kobo.zip" .)
+          (cd release && sha256sum -- *.zip > SHA256SUMS && cat SHA256SUMS && ls -l)
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: release
+          path: release/
+          if-no-files-found: error
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 1 }}
+          compression-level: 0
+
+  release:
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: release
+
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ needs.build.outputs.sha }}
+        run: |
+          set -euo pipefail
+          cd release
+          sha256sum -c SHA256SUMS
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            where=(--verify-tag)
+          else
+            where=(--target "$SHA")
+          fi
+          gh release create "kobo-$VERSION" --draft --title "$VERSION" \
+            --notes "reader-kobo $VERSION, built from ${SHA}." "${where[@]}" \
+            "reader-kobo-${VERSION}-kobo.zip" SHA256SUMS
+
+      - name: Publish the release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release edit "kobo-$VERSION" --draft=false --latest

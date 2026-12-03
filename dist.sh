@@ -51,3 +51,6 @@ arm-linux-gnueabihf-strip dist/plato dist/libs/*
 for f in dist/plato dist/libs/*; do
 	arm-linux-gnueabihf-objcopy --remove-section .note.ABI-tag "$f"
 done
+
+# The OTA update checks each file against MANIFEST and keeps, as the user's, any file it does not list.
+(cd dist && find . -type f ! -name MANIFEST -print0 | sed -z 's|^\./||' | LC_ALL=C sort -z | xargs -0 sha256sum > MANIFEST)

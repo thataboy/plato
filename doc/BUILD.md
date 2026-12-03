@@ -103,6 +103,17 @@ You can install the importer with:
 
 `tools/kobo-build.sh` sets up the environment and runs `./build.sh` then `./dist.sh`, producing `dist/`. It reads `KOBO_TC_BIN` (default `~/.cache/kobo-tc/tcbin`, the `arm-linux-gnueabihf-*` binaries) and `PATCHELF_BIN` (default `~/.cache/kobo-tc/pbin`, holding `patchelf`). `~/.cache/kobo-tc` was built by unpacking the koxtoolchain `kobov4` release into `tc4/`, symlinking its `arm-kobov4-linux-gnueabihf-*` binaries as `tcbin/arm-linux-gnueabihf-*`, and putting a `patchelf` binary in `pbin/`.
 
+`READER_KOBO_VERSION=AAAA.M.N` sets the version shown in « À propos » and sent to reader-hub; without it the build is `dev`. `dist.sh` writes `dist/MANIFEST` (`sha256sum` format, every shipped file): the over-the-air update checks the files against it and keeps, as the user's, any file it does not list.
+
+## Releases (reader-kobo)
+
+`.github/workflows/reader-kobo-release.yml` builds the package on GitHub with the same toolchain (koxtoolchain `2026.08` `kobov4` and Plato's `0.9.45` release, pinned by SHA-256; Rust `1.99.1`; `patchelf` from Ubuntu; MuPDF's sources, used only for the wrapper's headers, fetched by `thirdparty/download.sh` as in a local build), checks it with `tools/release_check.py` (ARM hard-float, GLIBC ≤ 2.18, no `.note.ABI-tag`, needed libraries shipped, version in the binary, `MANIFEST` matching), and publishes `reader-kobo-<version>-kobo.zip` (the contents of `dist/`) and `SHA256SUMS`. reader-hub offers it to the e-readers (board `kobo`).
+
+- Release: tag a commit of `main` with `kobo-AAAA.M.N` (greater than the latest release) and push the tag. The release is published once built. Push one tag at a time: GitHub keeps only one waiting run, and cancels the others.
+- Dry run: run the workflow by hand with a version; it builds `main` and leaves a draft release, to delete by hand before tagging that version.
+- A pull request touching the build scripts or the workflow builds the package without releasing it (artifact `release`).
+- Releases are never edited: a bad release is replaced by the next version.
+
 ## Host development
 
 - `tools/dev-env.sh`: builds MuPDF as host static libraries, for `cargo test` and the emulator.

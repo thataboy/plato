@@ -312,7 +312,11 @@ pub fn get_save_path(title: &str, kind: &str, context: &mut Context) -> (String,
     (path, library_index)
 }
 
-/// The About dialog's text (one line: the dialog does not wrap): this fork and its Plato version.
+/// The About dialog's text (one line: the dialog does not wrap): this fork's version and Plato's.
 pub fn about_text() -> String {
-    format!("reader-kobo — fork de Plato {}", env!("CARGO_PKG_VERSION"))
+    format!(
+        "reader-kobo {} — fork de Plato {}",
+        crate::reader_hub::VERSION,
+        env!("CARGO_PKG_VERSION")
+    )
 }

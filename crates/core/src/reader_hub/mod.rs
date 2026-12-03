@@ -6,6 +6,24 @@ pub mod qr;
 pub mod ui;
 pub mod worker;
 
+/// reader-kobo's release version (`AAAA.M.N`), set by the release CI through
+/// `READER_KOBO_VERSION`; `dev` for any other build.
+pub const VERSION: &str = match option_env!("READER_KOBO_VERSION") {
+    Some(v) => v,
+    None => "dev",
+};
+
+/// `reader-kobo/<version> (Kobo <model number>)`, logged by reader-hub. `MODEL_NUMBER` is
+/// exported by `plato.sh` from `.kobo/version`; anything but digits becomes `?`, since an invalid
+/// header value would fail the whole HTTP client, syncs included.
+pub fn user_agent() -> String {
+    let model = std::env::var("MODEL_NUMBER")
+        .ok()
+        .filter(|m| !m.is_empty() && m.bytes().all(|b| b.is_ascii_digit()))
+        .unwrap_or_else(|| "?".to_string());
+    format!("reader-kobo/{VERSION} (Kobo {model})")
+}
+
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::adapters::wire::parse_reply;

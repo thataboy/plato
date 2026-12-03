@@ -159,6 +159,7 @@ impl HttpHub {
         // No idle connections kept: the radio goes off between syncs, and a kept connection
         // would then hang until the timeout instead of failing fast as "no network".
         let client = Client::builder()
+            .user_agent(crate::reader_hub::user_agent())
             .timeout(std::time::Duration::from_secs(30))
             .pool_max_idle_per_host(0)
             .build()
@@ -666,6 +667,13 @@ mod tests {
         assert!(req
             .to_ascii_lowercase()
             .contains("authorization: bearer tok\r\n"));
+        assert!(
+            req.to_ascii_lowercase().contains(&format!(
+                "user-agent: reader-kobo/{} (kobo ",
+                crate::reader_hub::VERSION
+            )),
+            "{req}"
+        );
         assert!(
             req.ends_with(r#"{"updates":[],"held":{"d":"v1"}}"#),
             "{req}"
