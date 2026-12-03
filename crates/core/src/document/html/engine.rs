@@ -1615,7 +1615,9 @@ impl Engine {
 
         // A full-width float leaves no line beside it. Start the paragraph
         // below it instead of cropping words to a zero-width line.
-        let skipped_lines = para_shape.iter().take_while(|(a, b)| b <= a).count();
+        // The last entry is the block's own width: never skip it, or a block
+        // with no width at all would leave no line to lay the text on.
+        let skipped_lines = para_shape[..para_shape.len() - 1].iter().take_while(|(a, b)| b <= a).count();
         if skipped_lines > 0 {
             position.y += skipped_lines as i32 * style.line_height;
             para_shape.drain(..skipped_lines);
@@ -2488,6 +2490,15 @@ mod tests {
         pages.iter().flatten().filter_map(|command| match command {
             DrawCommand::Text(text) => Some(text), _ => None,
         }).collect()
+    }
+
+    #[test]
+    fn paragraph_in_a_zero_width_block_does_not_panic() {
+        // A block with no width has no room for text; laying it out must not panic.
+        let (_, pages) = layout("<div><p>Text</p></div>", "div {margin-left:150px; margin-right:150px;}", 200, 0);
+        assert!(!pages.is_empty());
+        let (_, pages) = layout("<p>Text</p><p>Next</p>", "p:first-child {width:0;}", 200, 0);
+        assert_eq!(texts(&pages).last().map(|t| t.text.as_str()), Some("Next"));
     }
 
     #[test]
