@@ -464,7 +464,8 @@ impl<H: Hub, S: StateStore, F: Fn(Notice) + Send + Sync + 'static> Worker<H, S, 
         let sent: Vec<String> = batch.updates.into_iter().map(|u| u.id).collect();
         let refused = ack_saves(&mut self.state, &std::mem::take(&mut reply.saves));
         // A failed download is fetched next time; until then its document is not adopted.
-        self.download_all(&downloads(&reply, &held, self.open().as_deref()));
+        // The files on disk, not the saved manifest: a lost state file must not refetch them.
+        self.download_all(&downloads(&reply, &self.held(&reply), self.open().as_deref()));
         let held = self.held(&reply);
         let manifest = reply.clone();
         // Read last: a document opened during the downloads is still deferred.
@@ -1573,6 +1574,20 @@ mod tests {
         assert!(plan.apply_status.iter().all(|(id, _)| id != "d2"));
         assert!(plan.apply_position.iter().all(|(id, ..)| id != "d2"));
         assert_eq!(state.docs.get("d2").and_then(|d| d.adopted.as_ref()), None);
+    }
+
+    /// After the state file is lost, the files already in the library are kept.
+    #[test]
+    fn files_on_disk_are_not_downloaded_again_without_state() {
+        let hub = FakeHub::default();
+        let r = rig("lost-state", ClientState::default(), WIFI_WAIT, hub);
+        fs::write(r.dir.join("d1-v1.epub"), "kept").unwrap();
+        fs::write(r.dir.join("d2-v2.epub"), "kept").unwrap();
+        r.send(AUTO);
+        let (notices, _, _, dir) = r.finish();
+        assert_eq!(fs::read_to_string(dir.join("d1-v1.epub")).unwrap(), "kept");
+        assert_eq!(fs::read_to_string(dir.join("d2-v2.epub")).unwrap(), "kept");
+        assert_eq!(statuses(&notices), vec![StatusLine::Syncing(None), synced()]);
     }
 
     #[test]
