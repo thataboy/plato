@@ -434,6 +434,7 @@ fn main() -> Result<(), Error> {
         }
 
         while let Ok(evt) = rx.recv_timeout(Duration::from_millis(20)) {
+            plato_core::reader_hub::ui::on_app_event(&evt, view.as_mut(), &tx, &mut rq, &mut context);
             match evt {
                 Event::Open(info) => {
                     let rotation = context.display.rotation;

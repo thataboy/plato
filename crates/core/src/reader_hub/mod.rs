@@ -57,6 +57,59 @@ pub(crate) mod test_support {
         }
     }
 
+    /// One HTTP request, head and body; `None` once the client closed the connection.
+    pub(crate) fn read_request(reader: &mut impl std::io::BufRead) -> Option<String> {
+        let (mut head, mut len) = (String::new(), 0);
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap() == 0 {
+                return None;
+            }
+            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                len = v.trim().parse().unwrap();
+            }
+            head.push_str(&line);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let mut body = vec![0; len];
+        reader.read_exact(&mut body).unwrap();
+        head.push_str(&String::from_utf8(body).unwrap());
+        Some(head)
+    }
+
+    /// Serves `response` to one request on a local port; yields the request received.
+    pub(crate) fn serve(response: Vec<u8>) -> (String, std::sync::mpsc::Receiver<String>) {
+        serve_each(vec![response])
+    }
+
+    /// Serves each response to one connection, in order, closing it after; yields the requests.
+    pub(crate) fn serve_each(responses: Vec<Vec<u8>>) -> (String, std::sync::mpsc::Receiver<String>) {
+        use std::io::{BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for response in responses {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream);
+                let head = read_request(&mut reader).unwrap();
+                let _ = reader.get_mut().write_all(&response);
+                tx.send(head).unwrap();
+            }
+        });
+        (url, rx)
+    }
+
+    pub(crate) fn http(status: &str, body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
     /// An empty directory, removed when dropped.
     pub(crate) struct TempDir(PathBuf);
 

@@ -1,16 +1,19 @@
 //! Runs the sync on its own thread: Plato sends commands, the worker answers with notices.
 
 use super::adapters::epub;
+use super::adapters::firmware::HttpFirmware;
+use super::adapters::package::{self, Dirs};
 use super::adapters::store::{JsonFileStore, STATE_FILE};
 use super::adapters::wire::HttpHub;
 use super::domain::adopt::{adopt, downloads};
 use super::domain::file_name;
-use super::domain::ports::{Hub, HubError, StateStore};
+use super::domain::ports::{Firmware, Hub, HubError, StateStore};
 use super::domain::queue::{ack_saves, record_local, record_save};
 use super::domain::types::{
     Batch, ClientState, LocalDoc, LocalStatus, NativeDoc, NativePlan, Position, Reply, SaveRequest,
     SyncOutcome, SyncResult,
 };
+use super::domain::update::{worth_offering, Offer, UpdateError};
 use crate::document::epub::EpubDocument;
 use crate::document::Document;
 use crate::settings::ReaderHubSettings;
@@ -34,6 +37,8 @@ pub(crate) struct Timing {
     pub show_after: Duration,
     /// The elapsed seconds are refreshed this often.
     pub tick: Duration,
+    /// A successful sync checks for an update of reader-kobo at most this often.
+    pub update_every: Duration,
 }
 
 impl Default for Timing {
@@ -43,6 +48,7 @@ impl Default for Timing {
             progress_every: Duration::from_secs(2),
             show_after: Duration::from_secs(10),
             tick: Duration::from_secs(2),
+            update_every: Duration::from_secs(3600),
         }
     }
 }
@@ -64,6 +70,9 @@ pub enum Command {
     Snapshot(Vec<NativeDoc>),
     /// Save this link to Readeck at the next sync.
     Save(String),
+    /// Asked from the menu: a sync, then a check for an update of reader-kobo (`install`: None),
+    /// or the installation of `install`. `may_ask_wifi` as in `Sync`.
+    Update { install: Option<Offer>, may_ask_wifi: bool },
 }
 
 /// The ID of the document open on screen, if any: set by the UI thread as it opens and
@@ -78,6 +87,18 @@ pub enum Notice {
     WantWifi { on: bool, manual: bool },
     /// A reply was adopted: Plato applies the plan and refreshes from the manifest.
     Applied(NativePlan, Reply),
+    Update(UpdateNotice),
+}
+
+/// About updates of reader-kobo itself.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UpdateNotice {
+    /// The latest release, if worth installing. `manual`: asked from the menu.
+    Checked { offer: Option<Offer>, manual: bool },
+    /// A check asked from the menu, or an installation, failed.
+    Failed(UpdateError),
+    /// This version is unpacked and checked in `reader-kobo.new/`.
+    Prepared(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -102,6 +123,12 @@ pub enum StatusLine {
     Unauthorized,
     /// The sync went through but the server refused saving links to Readeck: why.
     SaveRefused(String),
+    /// The update's download, in percent.
+    UpdateDownloading(u64),
+    /// Unpacking and checking the update.
+    UpdatePreparing,
+    UpdateReady(String),
+    UpdateFailed(UpdateError),
 }
 
 impl fmt::Display for StatusLine {
@@ -120,13 +147,21 @@ impl fmt::Display for StatusLine {
             StatusLine::Unreachable => write!(f, "Serveur injoignable"),
             StatusLine::Unauthorized => write!(f, "Jeton refusé"),
             StatusLine::SaveRefused(e) => write!(f, "Ajout à Readeck refusé : {e}"),
+            StatusLine::UpdateDownloading(p) => write!(f, "Téléchargement màj {p} %"),
+            StatusLine::UpdatePreparing => write!(f, "Vérification màj…"),
+            // ponytail: phase 3 of docs/plans/2026-12-03-kobo-ota.md stops before the switch;
+            // phase 4 restarts Plato instead of showing this.
+            StatusLine::UpdateReady(v) => write!(f, "Màj {v} prête"),
+            StatusLine::UpdateFailed(e) => write!(f, "Màj : {e}"),
         }
     }
 }
 
-/// Starts the worker with the real server and state file.
+/// Starts the worker with the real server and state file. `installed`: the directory of the
+/// running reader-kobo, which updates replace.
 pub fn spawn(
     settings: ReaderHubSettings,
+    installed: PathBuf,
     open: Open,
     notices: impl Fn(Notice) + Send + Sync + 'static,
 ) -> Sender<Command> {
@@ -134,15 +169,20 @@ pub fn spawn(
         path: settings.library_path.join(STATE_FILE),
     };
     let dir = settings.library_path.clone();
+    let (url, token) = (settings.url.clone(), settings.token.clone());
     let hub = move || HttpHub::new(&settings.url, &settings.token);
-    spawn_with(hub, store, dir, open, Timing::default(), notices)
+    let firmware = move || HttpFirmware::new(&url, &token);
+    spawn_with(hub, firmware, store, dir, Dirs::beside(installed), open, Timing::default(), notices)
 }
 
-/// `hub` is built on the worker thread.
-pub(crate) fn spawn_with<H: Hub>(
+/// `hub` and `firmware` are built on the worker thread.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_with<H: Hub, U: Firmware>(
     hub: impl FnOnce() -> H + Send + 'static,
+    firmware: impl FnOnce() -> U + Send + 'static,
     store: impl StateStore + Send + 'static,
     dir: PathBuf,
+    dirs: Dirs,
     open: Open,
     timing: Timing,
     notices: impl Fn(Notice) + Send + Sync + 'static,
@@ -155,6 +195,7 @@ pub(crate) fn spawn_with<H: Hub>(
         let mut w = Worker {
             state: store.load(),
             hub: hub(),
+            updates: Updates { firmware: firmware(), dirs, last_check: None, asked: None },
             store,
             positions: Positions {
                 dir: dir.clone(),
@@ -173,8 +214,9 @@ pub(crate) fn spawn_with<H: Hub>(
     tx
 }
 
-struct Worker<H, S, F> {
+struct Worker<H, U, S, F> {
     hub: H,
+    updates: Updates<U>,
     store: S,
     dir: PathBuf,
     positions: Positions,
@@ -188,6 +230,22 @@ struct Worker<H, S, F> {
     /// saved, so a restart lifts it.
     paused: bool,
     rx: Receiver<Command>,
+}
+
+/// Updates of reader-kobo, checked and installed after a successful sync.
+struct Updates<U> {
+    firmware: U,
+    dirs: Dirs,
+    /// The last check that got an answer; None before the first.
+    last_check: Option<Instant>,
+    /// Asked from the menu, for after the next sync.
+    asked: Option<UpdateAsk>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum UpdateAsk {
+    Check,
+    Install(Offer),
 }
 
 /// What the sync is doing, as the ticker sees it.
@@ -256,7 +314,7 @@ impl Phase {
     }
 }
 
-impl<H: Hub, S: StateStore, F: Fn(Notice) + Send + Sync + 'static> Worker<H, S, F> {
+impl<H: Hub, U: Firmware, S: StateStore, F: Fn(Notice) + Send + Sync + 'static> Worker<H, U, S, F> {
     /// Commands are read only between passes and during the Wi-Fi wait: those sent while a
     /// batch is in flight wait in the channel, so `record_local` never runs between
     /// taking a batch and the adoption of its reply.
@@ -310,6 +368,14 @@ impl<H: Hub, S: StateStore, F: Fn(Notice) + Send + Sync + 'static> Worker<H, S, 
                 record_save(&mut self.state, &url);
                 self.save();
             }
+            Command::Update { install, may_ask_wifi } => {
+                // An installation asked for wins over a check.
+                if install.is_some() || !matches!(self.updates.asked, Some(UpdateAsk::Install(_))) {
+                    self.updates.asked = Some(install.map_or(UpdateAsk::Check, UpdateAsk::Install));
+                }
+                self.paused = false;
+                return Some(Ask { manual: true, may_ask_wifi });
+            }
         }
         None
     }
@@ -355,6 +421,8 @@ impl<H: Hub, S: StateStore, F: Fn(Notice) + Send + Sync + 'static> Worker<H, S, 
                 }
             }
         };
+        // Before giving the network back.
+        self.after_sync(result, asked);
         if asked {
             (self.notify)(Notice::WantWifi { on: false, manual: ask.manual });
         }
@@ -367,6 +435,138 @@ impl<H: Hub, S: StateStore, F: Fn(Notice) + Send + Sync + 'static> Worker<H, S, 
             if asked { "asked" } else { "not asked" },
             error.map(|e| format!(", {e:?}")).unwrap_or_default(),
         );
+    }
+
+    /// Checks for an update, or installs it, as asked from the menu; otherwise checks at most
+    /// every `timing.update_every`. Only after a successful sync: its network is up, and its
+    /// failure says why the update can't be done.
+    /// `wifi_held`: the sync holds a use of Wi-Fi until it returns.
+    fn after_sync(&mut self, result: SyncResult, wifi_held: bool) {
+        let asked = self.updates.asked.take();
+        let error = match result {
+            SyncResult::Ok => None,
+            SyncResult::Offline => Some(UpdateError::NoNetwork),
+            SyncResult::Unreachable => Some(UpdateError::Unreachable),
+            SyncResult::Unauthorized => Some(UpdateError::Unauthorized),
+        };
+        if let Some(e) = error {
+            if asked.is_some() {
+                eprintln!("reader-hub: update: not done, the sync failed ({e:?})");
+                (self.notify)(Notice::Update(UpdateNotice::Failed(e)));
+            }
+            return;
+        }
+        match asked {
+            Some(UpdateAsk::Install(offer)) => {
+                // The sync found the network without asking for Wi-Fi: hold it all the same, or
+                // the radio goes off on its idle delay in the middle of the download.
+                if !wifi_held {
+                    (self.notify)(Notice::WantWifi { on: true, manual: true });
+                }
+                self.install(&offer);
+                if !wifi_held {
+                    (self.notify)(Notice::WantWifi { on: false, manual: true });
+                }
+            }
+            Some(UpdateAsk::Check) => self.check(true),
+            None if self.updates.last_check.is_none_or(|t| t.elapsed() >= self.timing.update_every) => {
+                self.check(false)
+            }
+            None => {}
+        }
+    }
+
+    /// A failed automatic check stays silent and is tried again at the next sync.
+    fn check(&mut self, manual: bool) {
+        let refused = self.updates.dirs.refused();
+        match self.updates.firmware.latest() {
+            Ok(latest) => {
+                self.updates.last_check = Some(Instant::now());
+                let offer = latest.clone().filter(|o| worth_offering(o, super::VERSION, refused.as_deref()));
+                eprintln!(
+                    "reader-hub: update: installed {}, latest {}{}",
+                    super::VERSION,
+                    latest.as_ref().map_or("none", Offer::version),
+                    refused.map(|r| format!(", refused {r}")).unwrap_or_default(),
+                );
+                (self.notify)(Notice::Update(UpdateNotice::Checked { offer, manual }));
+            }
+            Err(e) => {
+                eprintln!("reader-hub: update: check failed: {e:?}");
+                if manual {
+                    (self.notify)(Notice::Update(UpdateNotice::Failed(e)));
+                }
+            }
+        }
+    }
+
+    fn install(&mut self, offer: &Offer) {
+        let start = Instant::now();
+        eprintln!("reader-hub: update: installing {} ({} bytes)", offer.version(), offer.size());
+        match self.prepare_update(offer) {
+            Ok(carried) => {
+                // ponytail: phase 3 of docs/plans/2026-12-03-kobo-ota.md leaves the new version
+                // there; phase 4 writes `.update` and restarts Plato.
+                eprintln!(
+                    "reader-hub: update: {} ready in {} after {} s, {carried} user files carried; not switching yet",
+                    offer.version(),
+                    self.updates.dirs.new.display(),
+                    start.elapsed().as_secs(),
+                );
+                (self.notify)(Notice::Status(StatusLine::UpdateReady(offer.version().to_string())));
+                (self.notify)(Notice::Update(UpdateNotice::Prepared(offer.version().to_string())));
+            }
+            Err(e) => {
+                eprintln!("reader-hub: update: {} failed after {} s: {e:?}", offer.version(), start.elapsed().as_secs());
+                (self.notify)(Notice::Status(StatusLine::UpdateFailed(e)));
+                (self.notify)(Notice::Update(UpdateNotice::Failed(e)));
+            }
+        }
+    }
+
+    /// Downloads, checks and unpacks `offer` into `reader-kobo.new/`, then carries the user's
+    /// files over; their count.
+    fn prepare_update(&self, offer: &Offer) -> Result<usize, UpdateError> {
+        let dirs = &self.updates.dirs;
+        let local = |e: std::io::Error| {
+            eprintln!("reader-hub: update: {e}");
+            UpdateError::Local
+        };
+        dirs.prepare().map_err(local)?;
+        let zip = dirs.package();
+        let show = |done: u64| {
+            (self.notify)(Notice::Status(StatusLine::UpdateDownloading(done * 100 / offer.size())));
+        };
+        show(0);
+        let mut shown = Instant::now();
+        let start = Instant::now();
+        let got = self.updates.firmware.download(offer, &zip, &mut |done| {
+            if shown.elapsed() >= self.timing.progress_every {
+                show(done);
+                shown = Instant::now();
+            }
+        })?;
+        if got.size != offer.size() || got.sha256 != offer.sha256() {
+            eprintln!(
+                "reader-hub: update: downloaded {} bytes, SHA-256 {}; offered {} bytes, {}",
+                got.size, got.sha256, offer.size(), offer.sha256()
+            );
+            let _ = fs::remove_file(&zip);
+            return Err(UpdateError::Corrupt);
+        }
+        eprintln!("reader-hub: update: downloaded {} bytes in {} s", got.size, start.elapsed().as_secs());
+        (self.notify)(Notice::Status(StatusLine::UpdatePreparing));
+        let manifest = package::unpack(&zip, &dirs.new).inspect_err(|_| {
+            let _ = fs::remove_dir_all(&dirs.update);
+            let _ = fs::remove_dir_all(&dirs.new);
+        })?;
+        fs::remove_dir_all(&dirs.update).map_err(local)?;
+        let carried = package::carry_user_files(&dirs.installed, &dirs.new, &manifest).map_err(|e| {
+            let _ = fs::remove_dir_all(&dirs.new);
+            local(e)
+        })?;
+        package::sync();
+        Ok(carried)
     }
 
     /// Shows `phase` at once: the Wi-Fi wait without a time, the request again with the
@@ -421,6 +621,12 @@ impl<H: Hub, S: StateStore, F: Fn(Notice) + Send + Sync + 'static> Worker<H, S, 
                 }
                 // A manual sync makes the pass manual: Wi-Fi is taken again as an explicit
                 // use, which forces a scan.
+                Ok(cmd @ Command::Update { .. }) if !ask.manual => {
+                    self.handle(cmd);
+                    ask.manual = true;
+                    (self.notify)(Notice::WantWifi { on: false, manual: false });
+                    (self.notify)(Notice::WantWifi { on: true, manual: true });
+                }
                 Ok(Command::Sync { manual: true, .. }) if !ask.manual => {
                     ask.manual = true;
                     (self.notify)(Notice::WantWifi { on: false, manual: false });
@@ -651,7 +857,9 @@ impl Positions {
 mod tests {
     use super::*;
     use crate::reader_hub::domain::fixtures::*;
-    use crate::reader_hub::domain::ports::HubError;
+    use crate::reader_hub::adapters::package::tests::{good_files, package};
+    use crate::reader_hub::domain::ports::{Downloaded, HubError};
+    use sha2::Digest;
     use crate::reader_hub::domain::queue::{record_local, record_save};
     use crate::reader_hub::domain::types::{Batch, ClientState, Kind, LocalStatus, SaveResult};
     use std::collections::{BTreeSet, VecDeque};
@@ -698,6 +906,30 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct FakeFirmware {
+        /// Replies in order; no release once they run out.
+        latest: Mutex<VecDeque<Result<Option<Offer>, UpdateError>>>,
+        checks: Mutex<usize>,
+        /// What a download writes.
+        package: Mutex<Vec<u8>>,
+    }
+
+    impl Firmware for Arc<FakeFirmware> {
+        fn latest(&self) -> Result<Option<Offer>, UpdateError> {
+            *self.checks.lock().unwrap() += 1;
+            self.latest.lock().unwrap().pop_front().unwrap_or(Ok(None))
+        }
+
+        fn download(&self, _: &Offer, dest: &Path, progress: &mut dyn FnMut(u64)) -> Result<Downloaded, UpdateError> {
+            let bytes = self.package.lock().unwrap().clone();
+            fs::write(dest, &bytes).unwrap();
+            progress(bytes.len() as u64);
+            let sha256 = sha2::Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+            Ok(Downloaded { size: bytes.len() as u64, sha256 })
+        }
+    }
+
     impl StateStore for Arc<Mutex<ClientState>> {
         fn load(&self) -> ClientState {
             self.lock().unwrap().clone()
@@ -712,6 +944,7 @@ mod tests {
         tx: Sender<Command>,
         notices: Receiver<Notice>,
         hub: Arc<FakeHub>,
+        firmware: Arc<FakeFirmware>,
         store: Arc<Mutex<ClientState>>,
         open: Open,
         dir: TempDir,
@@ -728,16 +961,24 @@ mod tests {
     }
 
     fn rig_timing(name: &str, state: ClientState, hub: FakeHub, timing: Timing) -> Rig {
+        rig_updates(name, state, hub, FakeFirmware::default(), timing)
+    }
+
+    fn rig_updates(name: &str, state: ClientState, hub: FakeHub, firmware: FakeFirmware, timing: Timing) -> Rig {
         let dir = TempDir::new(name);
         let hub = Arc::new(hub);
+        let firmware = Arc::new(firmware);
         let store = Arc::new(Mutex::new(state));
         let (ntx, notices) = mpsc::channel();
         let fake = hub.clone();
+        let fake_firmware = firmware.clone();
         let open = Open::default();
         let tx = spawn_with(
             move || fake,
+            move || fake_firmware,
             store.clone(),
             dir.to_path_buf(),
+            Dirs::beside(dir.join("adds/reader-kobo")),
             open.clone(),
             timing,
             move |n| {
@@ -748,6 +989,7 @@ mod tests {
             tx,
             notices,
             hub,
+            firmware,
             store,
             open,
             dir,
@@ -952,6 +1194,10 @@ mod tests {
             StatusLine::Downloading { done: 3, total: 12 }.to_string(),
             "Téléchargement 3/12"
         );
+        // The bottom bar cuts the label after about 25 characters.
+        assert_eq!(StatusLine::UpdateDownloading(42).to_string(), "Téléchargement màj 42 %");
+        assert_eq!(StatusLine::UpdatePreparing.to_string(), "Vérification màj…");
+        assert_eq!(StatusLine::UpdateReady("2026.12.31".into()).to_string(), "Màj 2026.12.31 prête");
         assert_eq!(file_name("d1", "0123456789abcdef"), "d1-0123456789ab.epub");
         assert_eq!(file_name("d1", "v1"), "d1-v1.epub");
     }
@@ -1682,5 +1928,209 @@ mod tests {
         while rx.try_recv().is_ok() {}
         // The thread is joined: the sender it held is gone.
         assert_eq!(rx.recv_timeout(Duration::from_millis(50)), Err(mpsc::RecvTimeoutError::Disconnected));
+    }
+
+    fn updates(notices: &[Notice]) -> Vec<UpdateNotice> {
+        notices
+            .iter()
+            .filter_map(|n| match n {
+                Notice::Update(u) => Some(u.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn offer(version: &str, bytes: &[u8]) -> Offer {
+        let sha: String = sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
+        Offer::new(version, bytes.len() as u64, &sha).unwrap()
+    }
+
+    const UPDATE: Command = Command::Update { install: None, may_ask_wifi: true };
+
+    /// Collects notices up to the end of a sync, so that the next command starts a pass of its own.
+    fn wait_synced(r: &Rig, seen: &mut Vec<Notice>) {
+        loop {
+            let n = r.notices.recv_timeout(Duration::from_secs(5)).unwrap();
+            let done = matches!(n, Notice::Status(StatusLine::SyncedAt(_)));
+            seen.push(n);
+            if done {
+                return;
+            }
+        }
+    }
+
+    #[test]
+    fn successful_syncs_check_for_updates_at_most_every_period() {
+        let fw = FakeFirmware::default();
+        let newer = offer("2099.1.1", b"x");
+        fw.latest.lock().unwrap().push_back(Ok(Some(newer.clone())));
+        let r = rig_updates("update-auto", reading(), FakeHub::default(), fw, Timing::default());
+        let mut notices = vec![];
+        r.send(AUTO);
+        wait_synced(&r, &mut notices);
+        r.send(AUTO);
+        wait_synced(&r, &mut notices);
+        let fw = r.firmware.clone();
+        notices.extend(r.finish().0);
+        assert_eq!(*fw.checks.lock().unwrap(), 1);
+        assert_eq!(updates(&notices), [UpdateNotice::Checked { offer: Some(newer), manual: false }]);
+    }
+
+    #[test]
+    fn a_failed_automatic_check_is_silent_and_retried() {
+        let fw = FakeFirmware::default();
+        fw.latest.lock().unwrap().push_back(Err(UpdateError::Preparing));
+        let r = rig_updates("update-retry", reading(), FakeHub::default(), fw, Timing::default());
+        r.send(AUTO);
+        r.send(AUTO);
+        let fw = r.firmware.clone();
+        let (notices, ..) = r.finish();
+        assert_eq!(*fw.checks.lock().unwrap(), 2);
+        assert_eq!(updates(&notices), [UpdateNotice::Checked { offer: None, manual: false }]);
+    }
+
+    #[test]
+    fn menu_check_syncs_then_checks_even_if_recent() {
+        let fw = FakeFirmware::default();
+        fw.latest.lock().unwrap().extend([Ok(None), Err(UpdateError::Upstream)]);
+        let r = rig_updates("update-manual", reading(), FakeHub::default(), fw, Timing::default());
+        r.send(AUTO);
+        r.send(UPDATE);
+        let (notices, _, hub, _) = r.finish();
+        assert_eq!(hub.sent.lock().unwrap().len(), 2);
+        assert_eq!(
+            updates(&notices),
+            [UpdateNotice::Checked { offer: None, manual: false }, UpdateNotice::Failed(UpdateError::Upstream)]
+        );
+    }
+
+    #[test]
+    fn menu_check_reports_a_failed_sync() {
+        let hub = FakeHub::default();
+        hub.replies.lock().unwrap().push_back(Err(HubError::Unauthorized));
+        let r = rig_updates("update-sync-failed", reading(), hub, FakeFirmware::default(), Timing::default());
+        r.send(UPDATE);
+        let fw = r.firmware.clone();
+        let (notices, ..) = r.finish();
+        assert_eq!(*fw.checks.lock().unwrap(), 0);
+        assert_eq!(updates(&notices), [UpdateNotice::Failed(UpdateError::Unauthorized)]);
+    }
+
+    #[test]
+    fn same_older_and_refused_versions_are_not_offered() {
+        let fw = FakeFirmware::default();
+        fw.latest.lock().unwrap().extend([Ok(Some(offer("2099.1.1", b"x"))), Ok(Some(offer("2099.1.2", b"x")))]);
+        let r = rig_updates("update-refused", reading(), FakeHub::default(), fw, Timing::default());
+        let installed = r.dir.join("adds/reader-kobo");
+        fs::create_dir_all(&installed).unwrap();
+        fs::write(installed.join(".update-refused"), "2099.1.1\n").unwrap();
+        r.send(UPDATE);
+        r.send(UPDATE);
+        let (notices, ..) = r.finish();
+        assert_eq!(
+            updates(&notices),
+            [
+                UpdateNotice::Checked { offer: None, manual: true },
+                UpdateNotice::Checked { offer: Some(offer("2099.1.2", b"x")), manual: true },
+            ]
+        );
+    }
+
+    #[test]
+    fn install_prepares_the_new_directory() {
+        let dir = TempDir::new("update-package");
+        package(&dir.join("p.zip"), &good_files(), None);
+        let bytes = fs::read(dir.join("p.zip")).unwrap();
+        let fw = FakeFirmware::default();
+        *fw.package.lock().unwrap() = bytes.clone();
+        let r = rig_updates("update-install", reading(), FakeHub::default(), fw, Timing::default());
+        let adds = r.dir.join("adds");
+        for (rel, text) in [
+            ("reader-kobo/css/reader-user.css", "mine"),
+            ("reader-kobo/Settings.toml", "settings"),
+            ("reader-kobo/plato", "running"),
+            ("reader-kobo/plato.sh", "#! /bin/sh"),
+            ("reader-kobo.prev/plato", "previous"),
+            ("reader-kobo.bad/plato", "refused"),
+        ] {
+            fs::create_dir_all(adds.join(rel).parent().unwrap()).unwrap();
+            fs::write(adds.join(rel), text).unwrap();
+        }
+        let before = tree(&adds);
+        r.send(Command::Update { install: Some(offer("2099.1.1", &bytes)), may_ask_wifi: true });
+        let (notices, _, _, _dir) = r.finish();
+        assert_eq!(updates(&notices).last(), Some(&UpdateNotice::Prepared("2099.1.1".into())));
+        let s = statuses(&notices);
+        assert!(s.contains(&StatusLine::UpdateDownloading(0)), "{s:?}");
+        assert_eq!(s.last(), Some(&StatusLine::UpdateReady("2099.1.1".into())));
+        assert_eq!(fs::read_to_string(adds.join("reader-kobo.new/css/reader-user.css")).unwrap(), "mine");
+        assert!(adds.join("reader-kobo.new/plato").exists());
+        // Phase 3: nothing switches, nothing else changes, the download is gone.
+        assert!(!adds.join("reader-kobo.new/.update").exists());
+        assert!(!adds.join("reader-kobo.new/Settings.toml").exists());
+        let mut after = tree(&adds);
+        after.retain(|(p, _)| !p.starts_with("reader-kobo.new/"));
+        assert_eq!(after, before);
+    }
+
+    /// Every file under `dir`, by relative path, with its content.
+    fn tree(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut files: Vec<_> = walkdir::WalkDir::new(dir)
+            .into_iter()
+            .map(Result::unwrap)
+            .filter(|e| e.file_type().is_file())
+            .map(|e| {
+                let rel = e.path().strip_prefix(dir).unwrap().to_str().unwrap().to_string();
+                (rel, fs::read(e.path()).unwrap())
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn a_package_refused_after_download_leaves_nothing() {
+        let fw = FakeFirmware::default();
+        *fw.package.lock().unwrap() = b"not a zip".to_vec();
+        let r = rig_updates("update-not-zip", reading(), FakeHub::default(), fw, Timing::default());
+        installation(&r);
+        r.send(Command::Update { install: Some(offer("2099.1.1", b"not a zip")), may_ask_wifi: true });
+        let (notices, _, _, dir) = r.finish();
+        assert_eq!(updates(&notices).last(), Some(&UpdateNotice::Failed(UpdateError::Corrupt)));
+        assert!(!dir.join("adds/reader-kobo.update").exists());
+        assert!(!dir.join("adds/reader-kobo.new").exists());
+    }
+
+    /// An installed reader-kobo, as `Dirs::prepare` expects it.
+    fn installation(r: &Rig) {
+        fs::create_dir_all(r.dir.join("adds/reader-kobo")).unwrap();
+        fs::write(r.dir.join("adds/reader-kobo/plato.sh"), "#! /bin/sh").unwrap();
+    }
+
+    #[test]
+    fn an_installation_holds_wifi_when_the_sync_did_not_ask() {
+        let r = rig_updates("update-wifi", reading(), FakeHub::default(), FakeFirmware::default(), Timing::default());
+        installation(&r);
+        r.send(Command::Update { install: Some(offer("2099.1.1", b"x")), may_ask_wifi: true });
+        let (notices, ..) = r.finish();
+        let wifi: Vec<_> = notices.iter().filter(|n| matches!(n, Notice::WantWifi { .. })).collect();
+        assert_eq!(
+            wifi,
+            [&Notice::WantWifi { on: true, manual: true }, &Notice::WantWifi { on: false, manual: true }]
+        );
+    }
+
+    #[test]
+    fn a_download_that_differs_from_the_offer_is_corrupt() {
+        let fw = FakeFirmware::default();
+        *fw.package.lock().unwrap() = b"tampered".to_vec();
+        let r = rig_updates("update-corrupt", reading(), FakeHub::default(), fw, Timing::default());
+        installation(&r);
+        r.send(Command::Update { install: Some(offer("2099.1.1", b"original")), may_ask_wifi: true });
+        let (notices, _, _, dir) = r.finish();
+        assert_eq!(updates(&notices).last(), Some(&UpdateNotice::Failed(UpdateError::Corrupt)));
+        assert_eq!(statuses(&notices).last(), Some(&StatusLine::UpdateFailed(UpdateError::Corrupt)));
+        assert!(dir.join("adds/reader-kobo.update").exists());
+        assert!(!dir.join("adds/reader-kobo.update/package.zip").exists());
     }
 }

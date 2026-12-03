@@ -789,6 +789,7 @@ pub fn run() -> Result<(), Error> {
                 _ => {}
             }
         }
+        reader_hub::on_app_event(&evt, view.as_mut(), &tx, &mut rq, &mut context);
         match evt {
             Event::Device(de) => {
                 match de {

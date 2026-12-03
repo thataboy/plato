@@ -1032,6 +1032,7 @@ impl Home {
 
             if reader_hub::is_active(context) {
                 entries.insert(0, EntryKind::Command(reader_hub::sync_label(context).to_string(), EntryId::ReaderHubSync));
+                entries.insert(1, EntryKind::Command(reader_hub::update_label(context), EntryId::ReaderHubUpdate));
             }
 
             if !database.is_empty() {
@@ -1639,6 +1640,13 @@ impl View for Home {
             },
             Event::Select(EntryId::ReaderHubSync) => {
                 reader_hub::sync(context, true);
+                true
+            },
+            Event::Select(EntryId::ReaderHubUpdate) => {
+                if let Some(prompt) = reader_hub::update_selected(context) {
+                    let view = prompt.into_view(hub, rq, context);
+                    self.children.push(view);
+                }
                 true
             },
             Event::ReaderHub(ref notice) => {

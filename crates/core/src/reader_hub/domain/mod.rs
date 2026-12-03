@@ -4,6 +4,7 @@ pub mod adopt;
 pub mod ports;
 pub mod queue;
 pub mod types;
+pub mod update;
 
 /// The flat name of a document's file in the library directory.
 pub fn file_name(id: &str, version: &str) -> String {

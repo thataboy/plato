@@ -112,7 +112,7 @@ def back_home():
 
 
 def synced_status():
-    return (state()["status"] or "").startswith("Synchronisé à ")
+    return "Synchronisé à " in (state()["status"] or "")  # after "màj · " when an update is offered
 
 
 # --- Readeck.

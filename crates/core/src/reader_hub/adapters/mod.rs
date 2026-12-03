@@ -2,6 +2,8 @@
 //! Adapters depend on the domain, never on each other.
 
 pub mod epub;
+pub mod firmware;
+pub mod package;
 pub mod plato;
 pub mod store;
 pub mod wire;

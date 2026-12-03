@@ -136,7 +136,8 @@ impl Device {
             library_path: dir.clone(),
         };
         let (notices, rx) = mpsc::channel();
-        let tx = spawn(settings, Default::default(), move |n| {
+        // Updates go beside it: never next to the real installation.
+        let tx = spawn(settings, dir.join("reader-kobo"), Default::default(), move |n| {
             let _ = notices.send(n);
         });
         Device { dir, tx, rx }
