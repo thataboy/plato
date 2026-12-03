@@ -26,7 +26,7 @@ use self::djvu::DjvuOpener;
 use self::pdf::PdfOpener;
 use self::epub::EpubDocument;
 use self::html::HtmlDocument;
-use crate::geom::{Boundary, CycleDir};
+use crate::geom::{Boundary, CycleDir, Point};
 use crate::metadata::{TextAlign, Annotation};
 use crate::framebuffer::Pixmap;
 use crate::settings::INTERNAL_CARD_ROOT;
@@ -100,6 +100,10 @@ pub trait Document: Send+Sync {
     fn lines(&mut self, loc: Location) -> Option<(Vec<BoundedText>, usize)>;
     fn links(&mut self, loc: Location) -> Option<(Vec<BoundedText>, usize)>;
     fn images(&mut self, loc: Location) -> Option<(Vec<Boundary>, usize)>;
+    /// The path and bytes of the image drawn under `point`, in the coordinates of the page at `loc`.
+    fn image_at(&mut self, _loc: Location, _point: Point) -> Option<(String, Vec<u8>)> {
+        None
+    }
 
     fn pixmap(&mut self, loc: Location, scale: f32, samples: usize) -> Option<(Pixmap, usize)>;
     fn layout(&mut self, width: u32, height: u32, font_size: f32, dpi: u16);

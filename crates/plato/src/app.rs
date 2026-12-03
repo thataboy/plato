@@ -17,6 +17,7 @@ use plato_core::framebuffer::{Framebuffer, UpdateMode};
 use plato_core::framebuffer::{KoboFramebuffer1, KoboFramebuffer2};
 use plato_core::view::{View, Event, EntryId, EntryKind, ViewId, AppCmd, RenderData, RenderQueue, UpdateData};
 use plato_core::view::{handle_event, process_render_queue, wait_for_all};
+use plato_core::view::image_viewer::ImageViewer;
 use plato_core::view::common::{locate, locate_by_id, transfer_notifications, overlapping_rectangle};
 use plato_core::view::common::{toggle_input_history_menu, toggle_keyboard_layout_menu};
 use plato_core::view::frontlight::FrontlightWindow;
@@ -962,6 +963,15 @@ pub fn run() -> Result<(), Error> {
                             }
                         }
 
+                        // The image viewer turns its image without rotating the display under it,
+                        // when the book could follow.
+                        if locate_by_id(view.as_ref(), ViewId::ImageViewer).is_some() {
+                            if view.might_rotate() {
+                                handle_event(view.as_mut(), &Event::Device(DeviceEvent::RotateScreen(n)), &tx, &mut bus, &mut rq, &mut context);
+                            }
+                            continue;
+                        }
+
                         tx.send(Event::Select(EntryId::Rotate(n))).ok();
                     },
                     DeviceEvent::UserActivity if context.settings.auto_suspend > 0.0 => {
@@ -1341,9 +1351,20 @@ pub fn run() -> Result<(), Error> {
                     if stock_power && id == ViewId::ShareDialog {
                         context.frontlight.restore();
                     }
-                    let rect = overlapping_rectangle(view.child(index));
-                    rq.add(RenderData::expose(rect, UpdateMode::Gui));
+                    // The book takes the orientation the device was turned to while an image
+                    // was shown, read only now so that no turn queued before the close is lost;
+                    // the rotation redraws the book.
+                    let turned = view.child(index).downcast_ref::<ImageViewer>()
+                                     .map(ImageViewer::rotation)
+                                     .filter(|&n| n != context.display.rotation);
+                    if turned.is_none() {
+                        let rect = overlapping_rectangle(view.child(index));
+                        rq.add(RenderData::expose(rect, UpdateMode::Gui));
+                    }
                     view.children_mut().remove(index);
+                    if let Some(n) = turned {
+                        tx.send(Event::Select(EntryId::Rotate(n))).ok();
+                    }
                 }
             },
             Event::Select(EntryId::ToggleInverted) => {
@@ -1367,6 +1388,9 @@ pub fn run() -> Result<(), Error> {
                     } else {
                         rq.add(RenderData::new(view.id(), context.fb.rect(), UpdateMode::Full));
                     }
+                } else {
+                    // A closed image viewer leaves its image on screen for the rotation to redraw.
+                    rq.add(RenderData::new(view.id(), context.fb.rect(), UpdateMode::Full));
                 }
             },
             Event::Select(EntryId::SetRotationLock(rotation_lock)) => {

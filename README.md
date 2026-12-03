@@ -9,6 +9,7 @@ What reader-kobo adds to thataboy's Plato:
 - A three-position Wi-Fi setting (« Wi-Fi » menu: « Toujours allumé », « Autorisé », « Éteint »; `wifi = "always" | "on-demand" | "off"` in `Settings.toml`): one manager switches the radio on for whatever needs it (only explicit gestures when « Éteint »), off after `wifi-idle-off` minutes without use and on sleep, and detects the connection by its default route (`/proc/net/route`). Automatic syncs pause after a failed Wi-Fi wait (« Synchroniser et reprendre » lifts the pause).
 - Fixed-length progress bars in the library, the list kept on its page after a sync, a French AZERTY keyboard layout.
 - Frontlight gestures: a tap in the bottom-left corner toggles the light in the reader; a vertical swipe on the left or right 12 mm edge adjusts the intensity (left) or the warmth (right, premixed frontlights only) in the reader and on the home book list, in KOReader-style steps, with the level shown in a notification.
+- Image viewer: in EPUB and HTML books, a tap and hold on an image shows it full screen (KOReader-style), turned with the device as the rotation lock allows; a tap, swipe or page button closes it, and the book takes the device's new orientation.
 - A fix for a layout panic on zero-width blocks (proposed upstream).
 - Development tools: an emulator driven through a control socket (`tools/emu`), end-to-end scenarios against a real local stack (`tools/e2e/run.py`, stack in reader-hub's `dev/stack`), and the Kobo build (`tools/kobo-build.sh`).
 

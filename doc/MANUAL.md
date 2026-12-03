@@ -168,6 +168,10 @@ Simultaneous swipe sequences:
 
 To select text, tap and hold the first or last word of the selection. Wait for the selection feedback. Move your finger on the other end of the selection and lift it. If you've made a mistake, select *Adjust Selection* and tap on the correct ends; tap and hold the selection when you're done.
 
+### Images
+
+In EPUB and HTML books, tap and hold an image to show it as large as the screen allows, in the book's orientation. On devices with a gyroscope, the image turns when you turn the device, as the rotation lock allows, so a landscape image fills more of the screen when you turn the device sideways. Tap, swipe or press a page button to go back to the book; if you turned the device, the book then takes its new orientation.
+
 ## Changing settings and defaults
 
 When you change the margin width / font family / font size / font weight / line height / text align setting via the user interface, the change only applies to the book you are reading; the default setting is unchanged. This is by design and it's usually the behavior you want. To save a setting as the default, tap and hold on the corresponding icon. The new default will apply to subsequent books you open.

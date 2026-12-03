@@ -147,6 +147,14 @@ fn run(line: &str, ty: &Sender<DeviceEvent>, queries: &Sender<Request>, start: I
             ty.send(DeviceEvent::Button { time: now(), code, status: ButtonStatus::Released }).ok();
             Ok(String::new())
         },
+        Some("rotate") => {
+            let n = num(1)?;
+            if !(0..4).contains(&n) {
+                return Err(format!("rotation {} not in 0..4", n));
+            }
+            ty.send(DeviceEvent::RotateScreen(n as i8)).ok();
+            Ok(String::new())
+        },
         Some("shot") => {
             let path = words.get(1).ok_or("missing path")?.to_string();
             ask(queries, Query::Shot(path))

@@ -13,6 +13,7 @@ pub mod wall_clock;
 pub mod common;
 pub mod filler;
 pub mod image;
+pub mod image_viewer;
 pub mod icon;
 pub mod label;
 pub mod button;
@@ -511,6 +512,7 @@ pub enum ViewId {
     SearchMenu,
     LinkMenu,
     QrCode,
+    ImageViewer,
     SketchMenu,
     RenameDocument,
     RenameDocumentInput,

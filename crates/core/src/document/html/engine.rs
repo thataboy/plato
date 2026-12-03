@@ -2256,6 +2256,14 @@ impl Engine {
     }
 }
 
+/// The image drawn under `point`, in page coordinates.
+pub fn image_at(page: &[DrawCommand], point: Point) -> Option<&ImageCommand> {
+    page.iter().find_map(|command| match command {
+        DrawCommand::Image(image) if image.rect.includes(point) => Some(image),
+        _ => None,
+    })
+}
+
 fn format_list_prefix(kind: ListStyleType, index: usize) -> Option<String> {
     match kind {
         ListStyleType::None => None,
@@ -2425,6 +2433,16 @@ mod tests {
         let image = pages[0].iter().find_map(|c| match c { DrawCommand::Image(i) => Some(i), _ => None }).unwrap();
         assert_eq!(image.rect.width(), 30);
         assert_eq!(image.rect.height(), 30);
+    }
+
+    #[test]
+    fn image_at_finds_the_image_under_a_point_only() {
+        let (_, pages) = layout("<p>Text</p><p><img src='cap.svg'/></p>", "img {display:block; width:80px; margin:0 auto;}", 200, 0);
+        let rect = pages[0].iter().find_map(|c| match c { DrawCommand::Image(i) => Some(i.rect), _ => None }).unwrap();
+        let center = pt!((rect.min.x + rect.max.x) / 2, (rect.min.y + rect.max.y) / 2);
+        assert_eq!(image_at(&pages[0], center).map(|i| i.path.as_str()), Some("cap.svg"));
+        assert!(image_at(&pages[0], pt!(rect.min.x - 1, center.y)).is_none());
+        assert!(image_at(&pages[0], pt!(5, 5)).is_none());
     }
 
     #[test]

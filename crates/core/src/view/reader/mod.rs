@@ -71,6 +71,7 @@ use crate::color::{BLACK, WHITE, GRAY03, GRAY10};
 use crate::context::Context;
 use crate::reader_hub;
 use crate::reader_hub::qr::QrOverlay;
+use crate::view::image_viewer::ImageViewer;
 
 const HISTORY_SIZE: usize = 32;
 const RECT_DIST_JITTER: f32 = 24.0;
@@ -1163,6 +1164,23 @@ impl Reader {
             results_bar.update_page_label(current_page, pages_count, rq);
             results_bar.update_icons(current_page, pages_count, rq);
         }
+    }
+
+    /// Shows the image under `center` in the image viewer, if there is one.
+    fn open_image_at(&mut self, center: Point, rq: &mut RenderQueue, context: &Context) -> bool {
+        let found = self.chunks.iter().find_map(|chunk| {
+            let offset = center - chunk.position + chunk.frame.min;
+            let point = pt!((offset.x as f32 / chunk.scale) as i32, (offset.y as f32 / chunk.scale) as i32);
+            self.doc.lock().ok()?.image_at(Location::Exact(chunk.location), point)
+        });
+        let Some((path, data)) = found else {
+            return false;
+        };
+        match ImageViewer::new(self.rect, path.clone(), data, context.display.rotation, rq) {
+            Some(viewer) => self.children.push(Box::new(viewer) as Box<dyn View>),
+            None => eprintln!("Can't show image {}.", path),
+        }
+        true
     }
 
     #[inline]
@@ -4277,6 +4295,10 @@ impl View for Reader {
                         let radius = scale_by_dpi(24.0, CURRENT_DEVICE.dpi) as i32;
                         self.toggle_selection_menu(Rectangle::from_disk(center, radius), Some(true), rq, context);
                     }
+                    return true;
+                }
+
+                if self.open_image_at(center, rq, context) {
                     return true;
                 }
 

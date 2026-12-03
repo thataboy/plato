@@ -11,10 +11,10 @@ use crate::framebuffer::Pixmap;
 use crate::helpers::{Normalize, decode_entities, safe_slice};
 use crate::document::{Document, Location, TextLocation, TocEntry, BoundedText, chapter_from_uri};
 use crate::unit::pt_to_px;
-use crate::geom::{Rectangle, Boundary, Edge, CycleDir};
+use crate::geom::{Rectangle, Boundary, Edge, CycleDir, Point};
 use super::pdf::PdfOpener;
 use super::html::dom::{XmlTree, NodeRef};
-use super::html::engine::{Page, Engine, ResourceFetcher, is_block_for_layout};
+use super::html::engine::{Page, Engine, ResourceFetcher, is_block_for_layout, image_at};
 use super::html::layout::{StyleData, LoopContext};
 use super::html::layout::{RootData, DrawState, DrawCommand, TextCommand, ImageCommand};
 use super::html::layout::TextAlign;
@@ -908,6 +908,19 @@ impl Document for EpubDocument {
                 }
             }).collect(), offset)
         })
+    }
+
+    fn image_at(&mut self, loc: Location, point: Point) -> Option<(String, Vec<u8>)> {
+        if self.spine.is_empty() {
+            return None;
+        }
+
+        let offset = self.resolve_location(loc)?;
+        let (index, start_offset) = self.vertebra_coordinates(offset)?;
+        let page_index = self.page_index(offset, index, start_offset)?;
+        let path = image_at(&self.cache.get(&index)?[page_index], point)?.path.clone();
+        let data = self.archive.fetch(&path).map_err(|e| eprintln!("Can't fetch image {}: {:#}.", path, e)).ok()?;
+        Some((path, data))
     }
 
     fn pixmap(&mut self, loc: Location, scale: f32, samples: usize) -> Option<(Pixmap, usize)> {

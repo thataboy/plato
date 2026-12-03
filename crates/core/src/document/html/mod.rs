@@ -15,11 +15,11 @@ use crate::framebuffer::Pixmap;
 use crate::helpers::{Normalize, decode_entities};
 use crate::document::{Document, Location, TextLocation, TocEntry, BoundedText};
 use crate::unit::pt_to_px;
-use crate::geom::{Boundary, Edge, CycleDir};
+use crate::geom::{Boundary, Edge, CycleDir, Point};
 use self::dom::{XmlTree, NodeRef};
 use self::layout::{RootData, StyleData, DrawState, LoopContext};
 use self::layout::{DrawCommand, TextCommand, ImageCommand, TextAlign};
-use self::engine::{Page, Engine, ResourceFetcher};
+use self::engine::{Page, Engine, ResourceFetcher, image_at};
 use self::style::StyleSheet;
 use self::css::CssParser;
 use self::xml::XmlParser;
@@ -355,6 +355,14 @@ impl Document for HtmlDocument {
                 _ => None,
             }
         }).collect(), offset))
+    }
+
+    fn image_at(&mut self, loc: Location, point: Point) -> Option<(String, Vec<u8>)> {
+        let offset = self.resolve_location(loc)?;
+        let page_index = self.page_index(offset)?;
+        let path = image_at(&self.pages[page_index], point)?.path.clone();
+        let data = self.parent.fetch(&path).map_err(|e| eprintln!("Can't fetch image {}: {:#}.", path, e)).ok()?;
+        Some((path, data))
     }
 
     fn links(&mut self, loc: Location) -> Option<(Vec<BoundedText>, usize)> {
