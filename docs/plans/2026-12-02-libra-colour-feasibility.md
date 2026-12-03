@@ -285,6 +285,39 @@ cause of a next reboot will be inferred from the `boot:` and `plato-supervisor:`
 with no exit before it, the uptime giving the boot time) and what precedes them in `info.log`,
 such as the `dmesg` of a first refused sleep.
 
+## USB share delay (2026-12-03)
+
+The Colour shows up on the computer about 22 s after the share is accepted; the Libra H₂O in
+0.1–0.2 s (50 plugs since 2026-11-21). Not a regression: the Colour's first plug into Gabriel's
+PC, on 2026-12-02, already took 21.8 s. Nothing to fix in reader-kobo (decision of Gabriel).
+
+Cause: as soon as the cable is plugged in, the Colour shows the host a high-speed device although
+no gadget is bound yet, and that device never answers. The host's kernel log has
+`new high-speed USB device`, then `device descriptor read/64, error -110` at +5 s and +21 s
+(`usbcore.initial_descriptor_timeout`, 5 s), and only its next try, with a new device number,
+sees the gadget that Nickel or `usb-enable.sh` bound in the meantime, usually 2 to 5 s after the
+plug. When the share is accepted more than ~25 s after the plug, that first try has died on its
+own and the gadget is seen at once. The 4 fast shares in the host's log (2026-12-02 and 03) had
+no such early device: the host's first line came with the bind.
+
+Measured with Gabriel, Colour under Nickel alone (reader-kobo not running), one plug per case:
+
+| Case | Shows up on the host |
+|---|---|
+| Accepted after 37 s | at once after « Connect »; the device was seen at the plug, before any share |
+| Accepted at once, Colour's usual USB-C port (AMD xHCI, bus 1) | 21.7 s, two timeouts |
+| Accepted at once, H₂O's usual port (other controller, other cable) | 21.8 s, two timeouts |
+
+The 13 slow plugs under Plato from 2026-12-02 to 2026-12-03 have the same pattern, with
+`info.log` (`SwitchOff: USB sharing`, `Plato exited`) dating the gadget bind 2 to 5 s after the
+plug. So it is the Colour's MTK kernel or hardware, shared by Nickel and reader-kobo, and not the
+PC or its port. Not tested: the H₂O on the Colour's USB-C port (no cable).
+
+Not done, kept in case the delay becomes a nuisance: toggling the UDC's `soft_connect` in
+`usb-enable.sh` before the bind, so the host drops the first try (uncertain gain: the host may
+still wait for the timeout in progress), or lowering `usbcore.initial_descriptor_timeout` on the
+PC.
+
 ## Decisions (Gabriel, 2026-12-02)
 
 All the recommendations below were accepted:
