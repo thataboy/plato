@@ -1,5 +1,6 @@
 pub mod search_results;
 use self::search_results::{Hit, SearchResults};
+use self::toc_view::TocView;
 mod tool_bar;
 mod scrubber;
 mod bottom_bar;
@@ -8,6 +9,7 @@ mod margin_cropper;
 mod chapter_label;
 mod results_label;
 mod chapter_counter;
+mod toc_view;
 
 use std::thread;
 use std::sync::{Arc, Mutex};
@@ -62,7 +64,7 @@ use crate::helpers::save_toml;
 use crate::frontlight::LightLevels;
 use crate::gesture::GestureEvent;
 use crate::document::{Document, open, Location, TextLocation, BoundedText, Neighbors, BYTES_PER_PAGE};
-use crate::document::{TocEntry, SimpleTocEntry, TocLocation, toc_as_html, annotations_as_html, bookmarks_as_html};
+use crate::document::{TocEntry, SimpleTocEntry, TocLocation, annotations_as_html, bookmarks_as_html};
 use crate::document::html::HtmlDocument;
 use crate::metadata::{Info, FileInfo, ReaderInfo, Annotation, TextAlign, ZoomMode, ScrollMode, PageScheme};
 use crate::metadata::{Margin, CroppingMargins, make_query};
@@ -5044,25 +5046,24 @@ impl View for Reader {
                 false
             },
             Event::Show(ViewId::TableOfContents) => {
-                {
+                if locate_by_id(self, ViewId::TableOfContents).is_none() {
                     self.toggle_bars(Some(false), hub, rq, context);
+                    let toc = self.toc().or_else(|| self.doc.lock().unwrap().toc());
+                    if let Some(toc) = toc.filter(|toc| !toc.is_empty()) {
+                        let current_index = self.doc.lock().unwrap().chapter(self.current_page, &toc)
+                            .map_or(usize::MAX, |(entry, _, _)| entry.index);
+                        let view = TocView::new(self.rect, &toc, current_index);
+                        rq.add(RenderData::new(view.id(), *view.rect(), UpdateMode::Gui));
+                        self.children.push(Box::new(view));
+                    }
                 }
-                let mut doc = self.doc.lock().unwrap();
-                if let Some(toc) = self.toc()
-                                       .or_else(|| doc.toc())
-                                       .filter(|toc| !toc.is_empty()) {
-                    let chap = doc.chapter(self.current_page, &toc)
-                                  .map(|(c, _, _)| c);
-                    let chap_index = chap.map_or(usize::MAX, |chap| chap.index);
-                    let html = toc_as_html(&toc, chap_index);
-                    let link_uri = chap.and_then(|chap| {
-                        match chap.location {
-                            Location::Uri(ref uri) => Some(format!("@{}", uri)),
-                            Location::Exact(offset) => Some(format!("@{}", offset)),
-                            _ => None,
-                        }
-                    });
-                    hub.send(Event::OpenHtml(html, link_uri)).ok();
+                true
+            },
+            Event::Close(ViewId::TableOfContents) => {
+                if let Some(index) = locate_by_id(self, ViewId::TableOfContents) {
+                    let rect = *self.child(index).rect();
+                    self.children.remove(index);
+                    rq.add(RenderData::expose(rect, UpdateMode::Gui));
                 }
                 true
             },
