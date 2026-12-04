@@ -113,6 +113,7 @@ pub struct Settings {
     pub cover_image_gamma: f32,
     pub cover_image_cache_size: usize,
     pub resume_reading: bool,
+    pub open_new_books_at_toc: bool,
     pub resume_in_book: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_book: Option<LastBook>,
@@ -625,12 +626,13 @@ impl Default for Settings {
             cover_image_gamma: 1.2,
             cover_image_cache_size: 12,
             resume_reading: true,
+            open_new_books_at_toc: true,
             resume_in_book: false,
             last_book: None,
             selected_library: 0,
             #[cfg(all(target_arch = "arm", target_env = "musl"))]
             libraries: vec![LibrarySettings {
-                name: "Voyage test books".into(),
+                name: "Books".into(),
                 path: PathBuf::from("books"),
                 ..Default::default()
             }],
@@ -760,6 +762,20 @@ mod cover_cache_tests {
             let saved = toml::to_string(&settings).unwrap();
             assert_eq!(toml::from_str::<Settings>(&saved).unwrap().cover_image_cache_size, size);
         }
+    }
+}
+
+#[cfg(test)]
+mod open_new_books_at_toc_tests {
+    use super::Settings;
+
+    #[test]
+    fn defaults_to_enabled_and_can_be_disabled() {
+        assert!(toml::from_str::<Settings>("").unwrap().open_new_books_at_toc);
+        let settings: Settings = toml::from_str("open-new-books-at-toc = false").unwrap();
+        assert!(!settings.open_new_books_at_toc);
+        let saved = toml::to_string(&settings).unwrap();
+        assert!(!toml::from_str::<Settings>(&saved).unwrap().open_new_books_at_toc);
     }
 }
 

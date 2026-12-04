@@ -28,6 +28,8 @@ auto-power-off = 3.0
 # https://docs.rs/chrono/latest/chrono/format/strftime/index.html
 # Reopen the book at its saved position if Plato closed while reading.
 resume-reading = true
+# Show a book's table of contents the first time it is opened, if available.
+open-new-books-at-toc = true
 # Gamma in cover view. 1.0 is neutral. Higher values darken midtones.
 cover-image-gamma = 1.2
 # In-memory cover preview cache in MiB (0 disables it; values above 32 use 32).

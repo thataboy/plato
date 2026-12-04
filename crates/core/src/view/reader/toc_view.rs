@@ -57,13 +57,19 @@ pub struct TocView {
     expanded: FxHashSet<usize>,
     page: usize,
     current_index: usize,
+    show_page_numbers: bool,
     pressed: Option<Pressed>,
     held_buttons: FxHashSet<ButtonCode>,
     footer_controls: Cell<Option<(Rectangle, Rectangle)>>,
 }
 
 impl TocView {
-    pub fn new(rect: Rectangle, entries: &[TocEntry], current_index: usize) -> Self {
+    pub fn new(
+        rect: Rectangle,
+        entries: &[TocEntry],
+        current_index: usize,
+        show_page_numbers: bool,
+    ) -> Self {
         let mut rows = Vec::new();
         flatten(entries, 0, None, &mut rows);
         let mut toc = Self {
@@ -75,6 +81,7 @@ impl TocView {
             expanded: FxHashSet::default(),
             page: 0,
             current_index,
+            show_page_numbers,
             pressed: None,
             held_buttons: FxHashSet::default(),
             footer_controls: Cell::new(None),
@@ -104,6 +111,14 @@ impl TocView {
     }
     fn row_indent(&self, row: &Row) -> i32 {
         scale_by_dpi(28.0, CURRENT_DEVICE.dpi) as i32 * row.depth.min(6) as i32
+    }
+    fn page_number(&self, row: &Row) -> Option<usize> {
+        if self.show_page_numbers {
+            if let Location::Exact(index) = row.location {
+                return index.checked_add(1);
+            }
+        }
+        None
     }
     fn footer_control_rects(
         &self,
@@ -453,6 +468,7 @@ impl View for TocView {
             self.rect.width() as i32 - header - pad,
             BLACK,
         );
+        drop(draw);
         let draw_icon = |fb: &mut dyn Framebuffer, name: &str, rect: Rectangle, pressed: bool| {
             if pressed {
                 fb.draw_rectangle(&rect, BLACK);
@@ -547,15 +563,35 @@ impl View for TocView {
                 + indent
                 + self.toggle_width()
                 + scale_by_dpi(18.0, CURRENT_DEVICE.dpi) as i32;
-            draw(
-                fb,
+            let page_label = self.page_number(row).map(|page| page.to_string());
+            let page_plan = page_label
+                .as_ref()
+                .map(|label| font.plan(label, None, None));
+            let page_space = page_plan.as_ref().map_or(0, |plan| {
+                plan.width + scale_by_dpi(24.0, CURRENT_DEVICE.dpi) as i32
+            });
+            let title_plan = font.plan(
                 &row.title,
-                title_x,
-                top,
-                row_height,
-                self.rect.max.x - title_x - pad,
-                if pressed_link { WHITE } else { BLACK },
+                Some((self.rect.max.x - title_x - pad - page_space).max(1)),
+                None,
             );
+            font.render(
+                fb,
+                if pressed_link { WHITE } else { BLACK },
+                &title_plan,
+                pt!(title_x, baseline(top, row_height)),
+            );
+            if let Some(plan) = page_plan {
+                font.render(
+                    fb,
+                    if pressed_link { WHITE } else { BLACK },
+                    &plan,
+                    pt!(
+                        self.rect.max.x - pad - plan.width,
+                        baseline(top, row_height)
+                    ),
+                );
+            }
             fb.draw_rectangle(
                 &rect![
                     self.rect.min.x,
@@ -566,7 +602,6 @@ impl View for TocView {
                 GRAY10,
             );
         }
-        drop(draw);
         let top = self.rect.max.y - footer;
         if self.page > 0 {
             draw_icon(
@@ -678,6 +713,26 @@ impl View for TocView {
 mod tests {
     use super::*;
     #[test]
+    fn page_numbers_are_one_based_only_for_fixed_page_documents() {
+        let toc = vec![TocEntry {
+            title: "Start".into(),
+            location: Location::Exact(0),
+            index: 0,
+            children: vec![TocEntry {
+                title: "Section".into(),
+                location: Location::Exact(12),
+                index: 1,
+                children: vec![],
+            }],
+        }];
+        let fixed = TocView::new(rect![0, 0, 600, 800], &toc, 0, true);
+        assert_eq!(fixed.page_number(&fixed.rows[0]), Some(1));
+        assert_eq!(fixed.page_number(&fixed.rows[1]), Some(13));
+        let reflowable = TocView::new(rect![0, 0, 600, 800], &toc, 0, false);
+        assert_eq!(reflowable.page_number(&reflowable.rows[0]), None);
+    }
+
+    #[test]
     fn collapsed_tree_shows_top_level_and_expand_preserves_depth() {
         let toc = vec![
             TocEntry {
@@ -703,7 +758,7 @@ mod tests {
                 children: vec![],
             },
         ];
-        let mut view = TocView::new(rect![0, 0, 600, 800], &toc, 1);
+        let mut view = TocView::new(rect![0, 0, 600, 800], &toc, 1, false);
         assert_eq!(view.visible, vec![0, 3]);
         assert_eq!(view.highlighted_row(), Some(0));
         view.expanded.insert(0);
@@ -728,7 +783,7 @@ mod tests {
                 children: vec![],
             })
             .collect::<Vec<_>>();
-        let mut view = TocView::new(rect![0, 0, 600, 800], &toc, 0);
+        let mut view = TocView::new(rect![0, 0, 600, 800], &toc, 0, false);
         assert!(view.pages_count() > 2);
         assert_eq!(
             TocView::button_target(ButtonCode::Backward),
@@ -760,7 +815,7 @@ mod tests {
             index: 1,
             children: vec![],
         }];
-        let view = TocView::new(rect![0, 0, 1200, 800], &toc, 1);
+        let view = TocView::new(rect![0, 0, 1200, 800], &toc, 1, false);
         let (collapse, expand, page) = view.footer_control_rects(110, 100, 170);
         assert_eq!(
             expand.min.x - collapse.max.x,
@@ -804,7 +859,7 @@ mod tests {
                 children: vec![],
             }],
         });
-        let mut view = TocView::new(rect![0, 0, 600, 800], &toc, 32);
+        let mut view = TocView::new(rect![0, 0, 600, 800], &toc, 32, false);
         let current = view.highlighted_row().unwrap();
         assert_eq!(view.rows[current].title, "Detail");
         assert_eq!(

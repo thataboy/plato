@@ -1028,6 +1028,7 @@ pub fn run() -> Result<(), Error> {
                 view.handle_event(&Event::ToggleFrontlight, &tx, &mut bus, &mut rq, &mut context);
             },
             Event::Open(info) => {
+                let open_toc = info.reader.is_none() && context.settings.open_new_books_at_toc;
                 let rotation = context.display.rotation;
                 let dithered = context.fb.dithered();
                 if let Some(reader_info) = info.reader.as_ref() {
@@ -1046,7 +1047,10 @@ pub fn run() -> Result<(), Error> {
                     context.fb.set_dithered(context.settings.reader.dithered_kinds.contains(&info.file.kind));
                 }
                 let path = info.file.path.clone();
-                if let Some(r) = Reader::new(context.fb.rect(), *info, &tx, &mut context) {
+                if let Some(mut r) = Reader::new(context.fb.rect(), *info, &tx, &mut context) {
+                    if open_toc {
+                        r.open_toc_on_first_open();
+                    }
                     context.settings.resume_in_book = true;
                     context.settings.last_book = Some(LastBook {
                         library: context.library.home.clone(),

@@ -3653,6 +3653,22 @@ impl Reader {
             .map(|simple_toc| self.toc_aux(simple_toc, &mut index))
     }
 
+    fn toc_view(&self) -> Option<TocView> {
+        let toc = self.toc().filter(|toc| !toc.is_empty())
+            .or_else(|| self.doc.lock().unwrap().toc())
+            .filter(|toc| !toc.is_empty())?;
+        let current_index = self.doc.lock().unwrap().chapter(self.current_page, &toc)
+            .map_or(usize::MAX, |(entry, _, _)| entry.index);
+        let show_page_numbers = matches!(self.info.file.kind.as_str(), "pdf" | "djvu" | "djv");
+        Some(TocView::new(self.rect, &toc, current_index, show_page_numbers))
+    }
+
+    pub fn open_toc_on_first_open(&mut self) {
+        if let Some(view) = self.toc_view() {
+            self.children.push(Box::new(view));
+        }
+    }
+
     fn toc_aux(&self, simple_toc: &[SimpleTocEntry], index: &mut usize) -> Vec<TocEntry> {
         let mut toc = Vec::new();
         for entry in simple_toc {
@@ -5047,12 +5063,8 @@ impl View for Reader {
             },
             Event::Show(ViewId::TableOfContents) => {
                 if locate_by_id(self, ViewId::TableOfContents).is_none() {
-                    self.toggle_bars(Some(false), hub, rq, context);
-                    let toc = self.toc().or_else(|| self.doc.lock().unwrap().toc());
-                    if let Some(toc) = toc.filter(|toc| !toc.is_empty()) {
-                        let current_index = self.doc.lock().unwrap().chapter(self.current_page, &toc)
-                            .map_or(usize::MAX, |(entry, _, _)| entry.index);
-                        let view = TocView::new(self.rect, &toc, current_index);
+                    if let Some(view) = self.toc_view() {
+                        self.toggle_bars(Some(false), hub, rq, context);
                         rq.add(RenderData::new(view.id(), *view.rect(), UpdateMode::Gui));
                         self.children.push(Box::new(view));
                     }
