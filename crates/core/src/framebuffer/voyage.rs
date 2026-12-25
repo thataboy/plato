@@ -88,7 +88,7 @@ impl VoyageFramebuffer {
             || fix.line_length as usize != display.stride
             || (fix.smem_len as usize) < display.map_len()
         {
-            bail!("Voyage alpha requires the verified portrait grayscale framebuffer mode");
+            bail!("Voyage requires the verified portrait grayscale framebuffer mode");
         }
 
         // The fixed info reports enough mapped storage for every visible row.

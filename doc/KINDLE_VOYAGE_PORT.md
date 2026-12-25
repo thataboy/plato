@@ -2,7 +2,47 @@
 
 ## Current status
 
-Plato Voyage 0.5.8 is the current build for the jailbroken Voyage
+Build from `master` using the [Voyage guide](../tools/kindle-build/README.md).
+KUAL offers a framework-free reader and a reader that keeps the Kindle
+framework running. Both use `powerd`. On firmware 5.10.3, the framework-free
+reader passed device checks for PagePress, brightness, rotation, inversion,
+power-button and idle sleep, restoring the Kindle UI, and USB return after
+short and long transfers initiated by cable and by menu.
+
+## Framework-free lifecycle
+
+The launcher copies LuaJIT and the readiness helper to internal storage,
+saves PagePress and sleep settings, inhibits sleep and stops `lab126_gui`.
+The helper publishes `com.lab126.kaf.frameworkStarted` through the stock
+soft-float LIPC module. Plato releases sleep inhibition once input and
+power listeners are ready. A separate guard restores services if the
+launcher dies. Keep the launcher, guard and readiness helper off user
+storage so the reader can release it completely.
+
+For menu re-entry the launcher sends `usbPlugIn` and `usbConfigured`.
+A failed transfer stayed in drive mode with power active, the backing
+mount missing and no `usbUnconfigured` even after physical unplug.
+The [Lab126 driver](https://github.com/katadelos/linux-3.0.35-lab126/blob/master/drivers/usb/gadget/file_storage.c#L605-L626)
+only emits an offline notification when the kernel ONLINE bit was set.
+The [eject handler](https://github.com/katadelos/linux-3.0.35-lab126/blob/master/drivers/usb/gadget/file_storage.c#L1867-L1881)
+closes the backing file first.
+
+While the backing mount is missing and `volumd` remains in drive mode,
+the launcher checks for either of two conditions on successive polls.
+
+- The same previously populated `gadget-lun0/file` is now empty and
+  `online` reads zero.
+- The HAL listener observed a plug-out and the charger reports no VBUS.
+
+The launcher rechecks the condition and sends `usbUnconfigured` at most
+once per condition per menu transfer. Never infer eject from elapsed time
+or a missing node. Only `volumd` changes the USB export and mounts.
+Wait for both mounts, a released LUN and exit from drive mode before
+pausing the service again. Recheck storage after the process stops.
+
+## Earlier port history
+
+Plato Voyage 0.5.8 was built for the jailbroken Voyage
 running firmware 5.10.3. The Kindle branch incorporates local `master` through merge
 `a6fe284`. The user verified reading and saved progress, touch and PagePress,
 manual rotation, stock sleep and wake, brightness, wall charging, both USB

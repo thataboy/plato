@@ -30,7 +30,9 @@ use plato_core::input::{raw_events, device_events};
 use plato_core::gesture::{GestureEvent, gesture_events};
 use plato_core::helpers::{load_toml, save_toml};
 use plato_core::settings::{LastBook, ButtonScheme, Settings, SETTINGS_PATH, RotationLock, IntermKind};
-use plato_core::frontlight::{Frontlight, StandardFrontlight, NaturalFrontlight, PremixedFrontlight};
+use plato_core::frontlight::Frontlight;
+#[cfg(not(all(target_arch = "arm", target_env = "musl")))]
+use plato_core::frontlight::{StandardFrontlight, NaturalFrontlight, PremixedFrontlight};
 use plato_core::lightsensor::{LightSensor, KoboLightSensor};
 use plato_core::battery::Battery;
 #[cfg(not(all(target_arch = "arm", target_env = "musl")))]
@@ -41,7 +43,9 @@ use plato_core::view::reader::Reader;
 use plato_core::view::dialog::Dialog;
 use plato_core::view::intermission::Intermission;
 use plato_core::view::notification::Notification;
-use plato_core::device::{CURRENT_DEVICE, Orientation, FrontlightKind};
+use plato_core::device::{CURRENT_DEVICE, Orientation};
+#[cfg(not(all(target_arch = "arm", target_env = "musl")))]
+use plato_core::device::FrontlightKind;
 use plato_core::library::Library;
 use plato_core::font::Fonts;
 use plato_core::rtc::Rtc;
@@ -99,7 +103,7 @@ struct HistoryItem {
     dithered: bool,
 }
 
-fn build_context(fb: Box<dyn Framebuffer>, stock_power: bool) -> Result<Context, Error> {
+fn build_context(fb: Box<dyn Framebuffer>) -> Result<Context, Error> {
     let rtc = if VOYAGE { None } else { Rtc::new(RTC_DEVICE)
                   .map_err(|e| eprintln!("Can't open RTC device: {:#}.", e))
                   .ok() };
@@ -162,30 +166,28 @@ fn build_context(fb: Box<dyn Framebuffer>, stock_power: bool) -> Result<Context,
         Box::new(0u16) as Box<dyn LightSensor>
     };
 
+    #[cfg(not(all(target_arch = "arm", target_env = "musl")))]
     let levels = settings.frontlight_levels;
-    let frontlight = if VOYAGE {
-        Box::new(levels) as Box<dyn Frontlight>
-    } else { match CURRENT_DEVICE.frontlight_kind() {
+    #[cfg(not(all(target_arch = "arm", target_env = "musl")))]
+    let frontlight = match CURRENT_DEVICE.frontlight_kind() {
         FrontlightKind::Standard => Box::new(StandardFrontlight::new(levels.intensity)
                                         .context("can't create standard frontlight")?) as Box<dyn Frontlight>,
         FrontlightKind::Natural => Box::new(NaturalFrontlight::new(levels.intensity, levels.warmth)
                                         .context("can't create natural frontlight")?) as Box<dyn Frontlight>,
         FrontlightKind::Premixed => Box::new(PremixedFrontlight::new(levels.intensity, levels.warmth)
                                         .context("can't create premixed frontlight")?) as Box<dyn Frontlight>,
-    } };
+    };
 
     #[cfg(all(target_arch = "arm", target_env = "musl"))]
-    let frontlight = if stock_power {
-            let frontlight: Box<dyn Frontlight> = Box::new(crate::kindle::KindleFrontlight::read()?);
-            let levels = frontlight.levels();
-            settings.frontlight = levels.intensity > 0.0;
-            if settings.frontlight {
-                settings.frontlight_levels = levels;
-            }
-            frontlight
-    } else { frontlight };
-    #[cfg(not(all(target_arch = "arm", target_env = "musl")))]
-    let _ = stock_power;
+    let frontlight = {
+        let light: Box<dyn Frontlight> = Box::new(crate::kindle::KindleFrontlight::read()?);
+        let levels = light.levels();
+        settings.frontlight = levels.intensity > 0.0;
+        if settings.frontlight {
+            settings.frontlight_levels = levels;
+        }
+        light
+    };
 
     Ok(Context::new(fb, rtc, library, settings,
                     fonts, battery, frontlight, lightsensor))
@@ -324,8 +326,9 @@ pub fn run() -> Result<(), Error> {
         fb.set_rotation(startup_rotation).ok();
     }
 
-    let stock_power = VOYAGE && env::var("PLATO_VOYAGE_POWER").as_deref() == Ok("stock");
-    let mut context = build_context(fb, stock_power).context("can't build context")?;
+    #[cfg(all(target_arch = "arm", target_env = "musl"))]
+    let plato_sleep = env::var("PLATO_VOYAGE_POWER").as_deref() == Ok("plato-sleep");
+    let mut context = build_context(fb).context("can't build context")?;
 
     context.plugged = context.battery.status().is_ok_and(|v| v[0].is_wired());
 
@@ -348,7 +351,7 @@ pub fn run() -> Result<(), Error> {
     #[cfg(all(target_arch = "arm", target_env = "musl"))]
     let (raw_sender, touch_screen) = (
         None::<Sender<plato_core::input::InputEvent>>,
-        gesture_events(plato_core::input::voyage::events(plato_core::device::kindle::current()?, voyage_buttons.clone(), voyage_rotation, !stock_power)?),
+        gesture_events(plato_core::input::voyage::events(plato_core::device::kindle::current()?, voyage_buttons.clone(), voyage_rotation)?),
     );
     #[cfg(not(all(target_arch = "arm", target_env = "musl")))]
     let (raw_sender, touch_screen) = {
@@ -383,12 +386,11 @@ pub fn run() -> Result<(), Error> {
     #[cfg(not(all(target_arch = "arm", target_env = "musl")))]
     let voyage_wifi = None::<Sender<bool>>;
     #[cfg(all(target_arch = "arm", target_env = "musl"))]
-    let mut voyage_usb_seen = stock_power
-        && plato_core::input::voyage::cable_present().unwrap_or(context.plugged);
+    let mut voyage_usb = crate::voyage_usb::Connection::at_launch(
+        plato_core::input::voyage::cable_present().unwrap_or(context.plugged)
+    );
     #[cfg(all(target_arch = "arm", target_env = "musl"))]
-    let mut voyage_usb_pending = false;
-    #[cfg(all(target_arch = "arm", target_env = "musl"))]
-    let _stock_events = if stock_power {
+    let _stock_events = {
         let (stock_tx, stock_rx) = mpsc::channel();
         let listeners = plato_core::input::voyage::StockEvents::listen(stock_tx)?;
         let events = tx.clone();
@@ -397,8 +399,8 @@ pub fn run() -> Result<(), Error> {
                 if events.send(Event::Device(event)).is_err() { break; }
             }
         });
-        Some(listeners)
-    } else { None };
+        listeners
+    };
     let tx2 = tx.clone();
 
     thread::spawn(move || {
@@ -414,12 +416,6 @@ pub fn run() -> Result<(), Error> {
             while let Ok(evt) = usb_port.recv() {
                 tx3.send(Event::Device(evt)).ok();
             }
-        });
-    } else if !stock_power {
-        let timeout = tx.clone();
-        thread::spawn(move || {
-            thread::sleep(Duration::from_secs(180));
-            timeout.send(Event::Select(EntryId::Quit)).ok();
         });
     }
 
@@ -456,7 +452,7 @@ pub fn run() -> Result<(), Error> {
         Command::new(script).status().ok();
     }
 
-    if !stock_power {
+    if !VOYAGE {
         if context.settings.frontlight {
             let levels = context.settings.frontlight_levels;
             context.frontlight.set_warmth(levels.warmth);
@@ -509,11 +505,13 @@ pub fn run() -> Result<(), Error> {
     }
 
     #[cfg(all(target_arch = "arm", target_env = "musl"))]
-    let (mut stock_asleep, mut wake_generation) = (false, 0u32);
+    let mut sleep_cycle = crate::voyage_sleep::SleepCycle::default();
+    #[cfg(all(target_arch = "arm", target_env = "musl"))]
+    if plato_sleep {
+        crate::kindle::enable_plato_sleep()?;
+    }
     #[cfg(all(target_arch = "arm", target_env = "musl"))]
     let mut last_stock_activity: Option<Instant> = None;
-    #[cfg(all(target_arch = "arm", target_env = "musl"))]
-    let mut stock_suspend_baseline = None;
     let mut next_event = startup_book.map(|book| Event::Open(Box::new(book)));
     while let Some(mut evt) = next_event.take().or_else(|| rx.recv().ok()) {
         #[cfg(feature = "page-profiling")]
@@ -548,13 +546,10 @@ pub fn run() -> Result<(), Error> {
             continue;
         }
         #[cfg(all(target_arch = "arm", target_env = "musl"))]
-        if stock_power {
+        {
             match evt {
                 Event::Device(DeviceEvent::VoyageSleep) => {
-                    wake_generation = wake_generation.wrapping_add(1);
-                    if !stock_asleep {
-                        stock_asleep = true;
-                        stock_suspend_baseline = plato_core::input::voyage::suspended_seconds();
+                    if sleep_cycle.enter() {
                         view.handle_event(&Event::Suspend, &tx, &mut bus, &mut rq, &mut context);
                         context.library.flush();
                         if let Err(error) = save_toml(&context.settings, Path::new(SETTINGS_PATH)) {
@@ -562,15 +557,24 @@ pub fn run() -> Result<(), Error> {
                         }
                         rq = RenderQueue::new();
                         bus.clear();
-                        plato_core::input::voyage::set_stock_window_manager(true)?;
-                        eprintln!("Voyage reader paused for stock screensaver.");
+                        if plato_sleep {
+                            wait_for_all(&mut updating, &mut context);
+                            let rect = context.fb.rect();
+                            let sleep = Intermission::new(rect, IntermKind::Suspend, &context);
+                            // Use the full panel directly. The ordinary protected
+                            // refresh path would turn the light back on at sleep.
+                            sleep.render(context.fb.as_mut(), rect, &mut context.fonts);
+                            if let Err(error) = context.fb.update(&rect, UpdateMode::Full) {
+                                eprintln!("Voyage sleep screen failed: {error:#}");
+                            }
+                        } else {
+                            plato_core::input::voyage::set_stock_window_manager(true)?;
+                        }
                     }
                     continue;
                 }
                 Event::Device(DeviceEvent::VoyageWake) => {
-                    if stock_asleep {
-                        wake_generation = wake_generation.wrapping_add(1);
-                        let generation = wake_generation;
+                    if let Some(generation) = sleep_cycle.request_wake() {
                         let events = tx.clone();
                         thread::spawn(move || {
                             thread::sleep(Duration::from_millis(850));
@@ -580,22 +584,18 @@ pub fn run() -> Result<(), Error> {
                     continue;
                 }
                 Event::Device(DeviceEvent::VoyageWakeSettled(generation)) => {
-                    if stock_asleep && generation == wake_generation {
-                        plato_core::input::voyage::set_stock_window_manager(false)?;
-                        stock_asleep = false;
-                        if let (Some(before), Some(after)) = (
-                            stock_suspend_baseline.take(),
-                            plato_core::input::voyage::suspended_seconds(),
-                        ) {
-                            eprintln!("Voyage kernel suspend time: {:.2}s", (after - before).max(0.0));
+                    if sleep_cycle.settle(generation) {
+                        if !plato_sleep {
+                            plato_core::input::voyage::set_stock_window_manager(false)?;
                         }
+                        last_stock_activity = None;
                         context.frontlight.restore();
                         rq.add(RenderData::new(view.id(), context.fb.rect(), UpdateMode::Full));
                         process_render_queue(view.as_ref(), &mut rq, &mut context, &mut updating);
+                        tx.send(Event::WakeUp).ok();
                         tx.send(Event::ClockTick).ok();
                         tx.send(Event::BatteryTick).ok();
-                        eprintln!("Voyage reader redrawn after stock wake.");
-                        if std::mem::take(&mut voyage_usb_pending) {
+                        if voyage_usb.wake(plato_core::input::voyage::cable_present()) {
                             ask_voyage_usb(view.as_mut(), &mut rq, &mut context, false);
                             process_render_queue(view.as_ref(), &mut rq, &mut context, &mut updating);
                         }
@@ -603,27 +603,40 @@ pub fn run() -> Result<(), Error> {
                     continue;
                 }
                 Event::Device(DeviceEvent::Plug(PowerSource::Host)) => {
-                    if !voyage_usb_seen && plato_core::input::voyage::cable_present() != Some(false) {
-                        voyage_usb_seen = true;
-                        eprintln!("Voyage USB connection detected. Waiting for confirmation.");
-                        if stock_asleep {
-                            voyage_usb_pending = true;
-                        } else {
-                            ask_voyage_usb(view.as_mut(), &mut rq, &mut context, false);
-                            process_render_queue(view.as_ref(), &mut rq, &mut context, &mut updating);
+                    let present = plato_core::input::voyage::cable_present();
+                    if present != Some(false) { context.plugged = true; }
+                    if voyage_usb.host_connected(sleep_cycle.asleep(), present) {
+                        // Kindle powerd can blank the light on physical USB insertion.
+                        context.frontlight.restore();
+                        ask_voyage_usb(view.as_mut(), &mut rq, &mut context, false);
+                        process_render_queue(view.as_ref(), &mut rq, &mut context, &mut updating);
+                        if let Some(index) = locate_by_id(view.as_ref(), ViewId::ShareDialog) {
+                            let dialog = view.child(index).id();
+                            let events = tx.clone();
+                            thread::spawn(move || {
+                                thread::sleep(Duration::from_millis(750));
+                                events.send(Event::Device(DeviceEvent::VoyageUsbLightCheck(dialog))).ok();
+                            });
                         }
+                    }
+                    continue;
+                }
+                Event::Device(DeviceEvent::VoyageUsbLightCheck(dialog)) => {
+                    if !sleep_cycle.asleep() && locate_by_id(view.as_ref(), ViewId::ShareDialog)
+                        .is_some_and(|index| view.child(index).id() == dialog)
+                    {
+                        context.frontlight.restore();
                     }
                     continue;
                 }
                 Event::Device(DeviceEvent::Unplug(source)) => {
                     context.plugged = false;
                     if source == PowerSource::Host || plato_core::input::voyage::cable_present() == Some(false) {
-                        voyage_usb_seen = false;
-                        voyage_usb_pending = false;
+                        voyage_usb = crate::voyage_usb::Connection::Disconnected;
                         if let Some(index) = locate_by_id(view.as_ref(), ViewId::ShareDialog) {
                             let rect = *view.child(index).rect();
                             view.children_mut().remove(index);
-                            if !stock_asleep {
+                            if !sleep_cycle.asleep() {
                                 context.frontlight.restore();
                                 rq.add(RenderData::expose(rect, UpdateMode::Gui));
                                 process_render_queue(view.as_ref(), &mut rq, &mut context, &mut updating);
@@ -644,7 +657,7 @@ pub fn run() -> Result<(), Error> {
                     continue;
                 }
                 Event::Select(EntryId::Quit) => {}
-                _ if stock_asleep => continue,
+                _ if sleep_cycle.asleep() => continue,
                 Event::Device(DeviceEvent::Finger { status: plato_core::input::FingerStatus::Down, .. })
                 | Event::Device(DeviceEvent::Button { status: ButtonStatus::Pressed, .. }) => {
                     if last_stock_activity.is_none_or(|when| when.elapsed() >= Duration::from_secs(60)) {
@@ -669,7 +682,14 @@ pub fn run() -> Result<(), Error> {
                             continue;
                         }
                         exit_status = ExitStatus::VoyageUsb { reenter: reopen };
-                        eprintln!("Voyage USB handoff confirmed.");
+                        if plato_sleep {
+                            wait_for_all(&mut updating, &mut context);
+                            let rect = context.fb.rect();
+                            let shared = Intermission::new(rect, IntermKind::Share, &context);
+                            let mut frame = RenderQueue::new();
+                            frame.add(RenderData::new(shared.id(), rect, UpdateMode::Full));
+                            process_render_queue(&shared, &mut frame, &mut context, &mut updating);
+                        }
                     }
                     // Reader handles Back by persisting its reading position.
                     view.handle_event(&Event::Back, &tx, &mut bus, &mut rq, &mut context);
@@ -1210,7 +1230,7 @@ pub fn run() -> Result<(), Error> {
             },
             Event::Close(id) => {
                 if let Some(index) = locate_by_id(view.as_ref(), id) {
-                    if stock_power && id == ViewId::ShareDialog {
+                    if VOYAGE && id == ViewId::ShareDialog {
                         context.frontlight.restore();
                     }
                     let rect = overlapping_rectangle(view.child(index));

@@ -78,6 +78,11 @@ reusing objects built with the wrong configuration.
 ./dist.sh
 ```
 
+## Kindle Voyage
+
+See the [Kindle Voyage build guide](../tools/kindle-build/README.md) for the
+static ARMv7 build, KUAL ZIP, and upgrade steps.
+
 ## Developer Tools
 
 Install the required dependencies: *MuPDF 1.27.0*, *DjVuLibre*, *FreeType*, *HarfBuzz*.

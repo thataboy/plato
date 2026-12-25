@@ -216,6 +216,7 @@ pub enum DeviceEvent {
     VoyageSleep,
     VoyageWake,
     VoyageWakeSettled(u32),
+    VoyageUsbLightCheck(u64),
     VoyageMonitorLost,
     VoyageWifi { enabled: bool, online: bool },
 }

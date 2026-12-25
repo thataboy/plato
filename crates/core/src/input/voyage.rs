@@ -51,11 +51,11 @@ pub fn events(
     profile: &'static KindleProfile,
     inverted: Arc<AtomicBool>,
     rotation: Arc<AtomicI8>,
-    grab_power: bool,
 ) -> Result<Receiver<DeviceEvent>, Error> {
     // Open all required nodes before spawning any reader. If one grab fails,
     // dropping the files releases the earlier grabs before startup returns.
-    let devices = profile.input.sources(grab_power)
+    // Both launcher modes leave the power button to powerd.
+    let devices = profile.input.sources(false)
         .map(|(source, name)| open_device(name).map(|file| (source, file)))
         .collect::<Result<Vec<_>, _>>()?;
     let (tx, rx) = mpsc::channel();
@@ -345,7 +345,6 @@ impl StockEvents {
                     let Ok(line) = line else { break };
                     let mut fields = line.split_whitespace();
                     let Some(name) = fields.next() else { continue };
-                    eprintln!("{service}: {name} {}", fields.next().unwrap_or(""));
                     let event = match (service, name) {
                         ("com.lab126.powerd", "goingToScreenSaver" | "readyToSuspend") => DeviceEvent::VoyageSleep,
                         ("com.lab126.powerd", "outOfScreenSaver" | "exitingScreenSaver") => DeviceEvent::VoyageWake,
@@ -396,17 +395,4 @@ pub fn set_stock_window_manager(running: bool) -> Result<(), Error> {
         return Err(io::Error::last_os_error()).context("signalling the stock window manager");
     }
     Ok(())
-}
-
-/// BOOTTIME includes kernel suspend. MONOTONIC only advances while running.
-pub fn suspended_seconds() -> Option<f64> {
-    fn read(clock: libc::clockid_t) -> Option<f64> {
-        let mut time = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        (unsafe { libc::clock_gettime(clock, &mut time) } == 0)
-            .then(|| time.tv_sec as f64 + time.tv_nsec as f64 / 1e9)
-    }
-    Some(read(libc::CLOCK_BOOTTIME)? - read(libc::CLOCK_MONOTONIC)?)
 }

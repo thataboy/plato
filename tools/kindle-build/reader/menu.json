@@ -1,17 +1,17 @@
 {
   "items": [
     {
-      "name": "Plato Voyage Alpha",
+      "name": "Plato Voyage",
       "items": [
         {
-          "name": "Start reader with stock sleep",
-          "action": "sh ./bin/start.sh stock",
+          "name": "Start standalone Plato",
+          "action": "sh ./bin/start.sh direct-usb",
           "exitmenu": false,
           "status": false
         },
         {
-          "name": "Start bounded reader (fallback)",
-          "action": "sh ./bin/start.sh bounded",
+          "name": "Start with Kindle framework",
+          "action": "sh ./bin/start.sh stock",
           "exitmenu": false,
           "status": false
         }

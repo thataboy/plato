@@ -152,20 +152,21 @@ impl plato_core::frontlight::Frontlight for KindleFrontlight {
     }
 
     fn restore(&mut self) {
-        let result = self.apply(self.step).and_then(|()| {
-            if let Some(brightness) = self.hardware {
+        // powerd may reject flIntensity during USB enumeration. Its
+        // failure must not prevent restoring the last measured LED value.
+        let powerd = self.apply(self.step);
+        let result = match self.hardware {
+            Some(brightness) => (|| -> Result<(), Error> {
                 let current: u32 = fs::read_to_string(self.profile.brightness)?.trim().parse()?;
                 if current != brightness {
-                    // Stock can dim the hardware while retaining the same
-                    // LIPC level, so setting that level may be a no-op.
                     fs::write(self.profile.brightness, format!("{brightness}\n"))?;
                 }
-            }
-            Ok(())
-        });
-        match result {
-            Ok(()) => eprintln!("Voyage frontlight restored: {}/25", self.step),
-            Err(error) => eprintln!("Voyage frontlight restore failed: {error:#}"),
+                Ok(())
+            })(),
+            None => powerd,
+        };
+        if let Err(error) = result {
+            eprintln!("Voyage frontlight restore failed: {error:#}");
         }
     }
 
@@ -177,6 +178,17 @@ impl plato_core::frontlight::Frontlight for KindleFrontlight {
             warmth: 0.0,
         }
     }
+}
+
+/// The launcher inhibits sleep during GUI shutdown. Release it only once
+/// the app has opened the input devices and subscribed to powerd.
+pub fn enable_plato_sleep() -> Result<(), Error> {
+    note_activity();
+    run_lipc("lipc-set-prop", &["-i", POWERD, "preventScreenSaver", "0"])?;
+    if run_lipc("lipc-get-prop", &[POWERD, "preventScreenSaver"])?.trim() != "0" {
+        bail!("Voyage screensaver remains inhibited");
+    }
+    Ok(())
 }
 
 pub fn note_activity() {
