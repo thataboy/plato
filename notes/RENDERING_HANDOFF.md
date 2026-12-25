@@ -3,7 +3,7 @@
 Build both Kobo and Voyage from `master`. Integration merge `313835b` combines
 Kobo master `9c5ef62` with `codex/voyage-page-profiling` at `c50e327`.
 The combined default build passed the user’s Libra 2 smoke tests on
-2026-11-12, including Wi-Fi and rotation, with no reported regression. See `doc/KINDLE_VOYAGE_PORT.md` for the Voyage history,
+2026-11-12, including Wi-Fi and rotation, with no reported regression. See `notes/KINDLE_VOYAGE_PORT.md` for the Voyage history,
 device setup, and build details. The original Kindle branches, the
 `codex/voyage-line-height-override` branch, and the stash named “Voyage
 display experiments through 0.5.4” remain separate checkpoints.

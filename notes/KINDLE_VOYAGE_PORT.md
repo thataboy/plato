@@ -516,7 +516,7 @@ Integration commit `313835b` combines the 0.5.8 Voyage source at
 backends and launchers, consolidating the overlapping profiling code into
 `tap_profile` with one `ProfileTap` event. Profiling remains optional and
 Voyage's diagnostic completion waits are preserved. The separate line-height
-experiment is not included. See `doc/RENDERING_HANDOFF.md` for the integration
+experiment is not included. See `notes/RENDERING_HANDOFF.md` for the integration
 validation history. Current Kobo and Voyage builds both use `master`.
 
 
