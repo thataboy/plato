@@ -59,6 +59,7 @@ use fxhash::FxHashMap;
 use downcast_rs::{Downcast, impl_downcast};
 use crate::font::Fonts;
 use crate::color::Color;
+use crate::frontlight::Frontlight;
 use crate::document::{Location, TextLocation};
 use crate::settings::{ButtonScheme, FirstColumn, LibraryView, RotationLock};
 use crate::metadata::{Info, ZoomMode, ScrollMode, SortMethod, TextAlign, SimpleStatus, PageScheme, Margin};
@@ -287,60 +288,74 @@ pub fn process_render_queue(view: &dyn View, rq: &mut RenderQueue, context: &mut
                   rects.len(), drawing.elapsed().as_secs_f64() * 1000.0);
 
         for rect in rects {
-            let normal_update = if mode == UpdateMode::Full
-                                   && context.fb.inverted()
-                                   && context.settings.frontlight
-                                   && context.settings.suppress_screen_flash {
-                if let Err(error) = context.fb.wait_for_pending_updates() {
-                    eprintln!("Can't prepare protected full refresh: {error:#}.");
-                    continue;
-                }
-                context.set_frontlight(false);
-                false
+            if mode == UpdateMode::Full && context.fb.inverted()
+                    && context.settings.frontlight && context.settings.suppress_screen_flash {
+                protected_refresh(context.fb.as_mut(), context.frontlight.as_mut(), &rect);
             } else {
-                true
-            };
-            #[cfg(feature = "page-profiling")]
-            if crate::tap_profile::is_page_turn() {
-                crate::tap_profile::point(match mode {
-                    UpdateMode::Partial => "partial panel submit start",
-                    UpdateMode::Full => "full panel submit start",
-                    _ => "GUI panel submit start",
-                });
-            }
-            let submitted = context.fb.update(&rect, mode);
-            #[cfg(feature = "prefetch-profiling")]
-            if submitted.is_ok() {
-                tracing::info!(target: "plato_prefetch", stage = "frame-submitted",
-                    mode = ?mode, rect = ?rect);
-            }
-            #[cfg(feature = "page-profiling")]
-            if submitted.is_ok() && crate::tap_profile::is_page_turn() {
-                crate::tap_profile::point(match mode {
-                    UpdateMode::Partial => "partial panel submitted",
-                    UpdateMode::Full => "full panel submitted",
-                    _ => "GUI panel submitted",
-                });
-            }
-            match submitted {
-                Ok(token) =>
-                    if normal_update {
-                        updating.push(UpdateData { token, rect, time: Instant::now()});
-                    } else {
-                        match context.fb.wait(token) {
-                            #[cfg(feature = "page-profiling")]
-                            Ok(_) if crate::tap_profile::is_page_turn() =>
-                                crate::tap_profile::point("full display complete"),
-                            Ok(_) => (),
-                            Err(error) => eprintln!("process_render_queue {token}, {rect}: {error:#}"),
-                        }
-                        context.set_frontlight(true);
-                    },
-                Err(err) => { eprintln!("Can't update {}: {:#}.", rect, err); },
+                match submit_update(context.fb.as_mut(), &rect, mode) {
+                    Ok(token) => updating.push(UpdateData { token, rect, time: Instant::now() }),
+                    Err(error) => eprintln!("Can't update {rect}: {error:#}."),
+                }
             }
         }
     }
 }
+
+fn submit_update(fb: &mut dyn Framebuffer, rect: &Rectangle, mode: UpdateMode) -> anyhow::Result<u32> {
+    #[cfg(feature = "page-profiling")]
+    if crate::tap_profile::is_page_turn() {
+        crate::tap_profile::point(match mode {
+            UpdateMode::Partial => "partial panel submit start",
+            UpdateMode::Full => "full panel submit start",
+            _ => "GUI panel submit start",
+        });
+    }
+    let submitted = fb.update(rect, mode);
+    #[cfg(feature = "prefetch-profiling")]
+    if submitted.is_ok() {
+        tracing::info!(target: "plato_prefetch", stage = "frame-submitted", mode = ?mode, rect = ?rect);
+    }
+    #[cfg(feature = "page-profiling")]
+    if submitted.is_ok() && crate::tap_profile::is_page_turn() {
+        crate::tap_profile::point(match mode {
+            UpdateMode::Partial => "partial panel submitted",
+            UpdateMode::Full => "full panel submitted",
+            _ => "GUI panel submitted",
+        });
+    }
+    submitted
+}
+
+fn protected_refresh(fb: &mut dyn Framebuffer, light: &mut dyn Frontlight, rect: &Rectangle) {
+    if let Err(error) = fb.prepare_protected_refresh() {
+        eprintln!("Can't prepare protected full refresh: {error:#}.");
+        return;
+    }
+    // Blanking is temporary. Keep the user's warmth and enabled setting intact.
+    let intensity = light.levels().intensity;
+    light.set_intensity(0.0);
+    let mut restored = false;
+    let mut restore = || {
+        if !restored {
+            light.set_intensity(intensity);
+            restored = true;
+        }
+    };
+
+    let result = submit_update(fb, rect, UpdateMode::Full)
+        .and_then(|token| fb.wait_for_protected_refresh(token, &mut restore));
+    // Also restore on submission or wait failure, unless the panel already settled.
+    restore();
+    match result {
+        #[cfg(feature = "page-profiling")]
+        Ok(_) if crate::tap_profile::is_page_turn() => crate::tap_profile::point("full display complete"),
+        Ok(_) => (),
+        Err(error) => eprintln!("Can't update {rect}: {error:#}."),
+    }
+}
+
+#[cfg(test)]
+mod protected_refresh_tests;
 
 #[inline]
 pub fn wait_for_all(updating: &mut Vec<UpdateData>, context: &mut Context) {

@@ -40,6 +40,15 @@ pub trait Framebuffer {
     fn shift_region(&mut self, rect: &Rectangle, drift: u8);
     fn update(&mut self, rect: &Rectangle, mode: UpdateMode) -> Result<u32, Error>;
     fn wait(&self, token: u32) -> Result<i32, Error>;
+    // Do any potentially blocking preparation while the page is still lit.
+    fn prepare_protected_refresh(&mut self) -> Result<(), Error> {
+        self.wait_for_pending_updates()
+    }
+    // A backend with an unreliable completion signal may relight early, but must
+    // still finish its wait before the caller draws into the framebuffer again.
+    fn wait_for_protected_refresh(&self, token: u32, _on_deadline: &mut dyn FnMut()) -> Result<i32, Error> {
+        self.wait(token)
+    }
     fn wait_for_pending_updates(&self) -> Result<(), Error> {
         Ok(())
     }
