@@ -37,54 +37,34 @@ earlier book-opening work from the tap.
 
 The reader setting `idle-pagination` defaults to true. Set it to false in
 `[reader]` to disable the full-book pass independently of
-`chapter-endpoint-lookahead-files`. After the visible page is submitted and
-any requested chapter count finishes, the low-priority chapter worker waits
-three seconds. A new navigation request interrupts the wait or cancels the
-pass cooperatively. An ongoing parse or cache write can still finish.
-Closing or suspending the reader drops the worker.
+`chapter-endpoint-lookahead-files`. The pass starts three seconds after the
+first page submission for a layout. Navigation can cancel chapter lookahead
+but leaves the independent book worker running, including its initial delay.
+Reflow, closing the book, suspend and USB sharing cancel the pass cooperatively.
+An ongoing parse or write can still finish. Failed passes retry after 10 seconds,
+doubling the delay up to two minutes. The worker checks disk on each attempt.
 
-The pass opens its own EPUB with the reader's layout settings. It proceeds
-forward from the next spine file, wraps around and checks the current file
-last. It skips paths already present for that layout. Normal cache reads
-still validate each entry. Each new display list is written synchronously
-on the worker and released before the next file. The worker remembers a
-completed pass for the current layout. Reopening a book checks disk again.
-The usual cache size limit applies. This phase builds no book-wide page index.
+Each worker has its own document. For a given book, layout and spine, one
+background worker reserves the cache path through the final rename. The other
+waits for publication or cancellation, then checks the cache again. Foreground
+navigation never waits on a reservation. If it needs the same missing file
+immediately, it can lay it out independently. The writer skips duplicate saves.
 
-On the Voyage the chapter worker releases its document after each count.
-Before opening an idle document and before each missing file, it checks
-MemAvailable (or MemFree on older kernels). It defers work below 16 MiB
-plus 16 times the uncompressed XHTML size. This heuristic leaves room for
-the Kindle framework. A subsequent page change retries the pass. Very large
-files may still require foreground layout. The check cannot guarantee peak
-memory usage during parsing or image decoding.
+The book worker starts with the next spine file, wraps around and checks
+the current file last. It writes each
+new display list synchronously and releases it before the next file. The
+Voyage releases the lookahead document after each count. Neither launch
+mode gates pagination on free memory. The Voyage kernel lacks MemAvailable,
+and low MemFree alone caused unnecessary deferrals.
 
-Build with `--features idle-pagination-profiling` for these records in Kobo
-`.adds/plato/info.log` or Voyage `plato-diagnostics/reader-*.txt`.
-
-- `EPUB_IDLE` logs each pass and each newly written spine file. The summary
-  includes elapsed wall time, worker thread CPU time, time spent writing
-  (including compression and writer lock waits), newly cached pages and compressed
-  bytes. Cancelled passes include time spent on unfinished work.
-  `rss_kib` samples process-wide resident memory on Linux. It is zero if
-  unavailable and can include unrelated allocations. Free and available RAM
-  are system-wide samples. Zero available RAM can indicate an older kernel
-  without MemAvailable.
-- `EPUB_WRITE` splits serialization and compression from file operations
-  in microseconds for all writers. File timing includes metadata and rename,
-  with no forced sync. `EPUB_PRUNE` reports scan time and byte totals.
-- `EPUB_COUNT` measures chapter lookahead separately.
-- `EPUB_LAYOUT` records disk hits (including loading-indicator checks)
-  and foreground builds. `EPUB_PIXMAP` logs document lock and raster times.
-  `EPUB_PREP` splits time before reader update from preparing the frame,
-  including the requested refresh mode. Protected refreshes log panel waits.
-- `EPUB_NAV` times opening or navigating until a queued event runs after
-  frame submission. Queue delays are included. This does not measure panel
-  completion. The page field is a source offset.
-
-The profiling build shows elapsed time since opening or the latest layout
-change and cumulative idle worker time for the current session. The latter
-includes interrupted passes and excludes the three-second waits, chapter
-lookahead and final asynchronous pruning. `EPUB_COMPLETE` reports both.
-If the idle worker wrote no files the toast reads “Book already paginated”.
-Cancelled or failed passes do not trigger a toast.
+A complete pass publishes a layout-specific `.counts` file by atomic rename.
+It contains the layout key ID, a 32-bit page count per spine and a checksum.
+If this file is missing or damaged the pass reads counts from the headers of
+existing display lists. A valid index can outlive individual display lists,
+which are checked and rebuilt separately. The reader sums counts from the end
+of the spine once, then subtracts the current screen and earlier screens in
+its file to display remaining turns. Synthetic locations still drive navigation.
+The default is `book-turns = false` under `[reader.progress-bar]`, with a
+per-book override in reading state only when the value differs. The mini
+progress bar accepts scope changes even before counts are available. It shows
+`-- ➤` or `--- ◆` until it has a count for the selected scope.

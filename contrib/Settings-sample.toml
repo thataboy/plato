@@ -117,8 +117,10 @@ max-trash-size = 33_554_432
 [reader]
 # Maximum additional uncached EPUB continuation/boundary files to paginate for chapter turns.
 # 0 uses existing pagination only. If the entire gap exceeds this budget, the
-# value stays blank and no files are laid out. Reflow makes layouts uncached again.
+# chapter counter skips lookahead. Whole-book pagination is independent.
 chapter-endpoint-lookahead-files = 3
+# Start filling the EPUB layout cache three seconds after opening or reflowing the book.
+idle-pagination = true
 # How to react when a book is finished.
 # Possible values: "notify", "close".
 finished = "close"
@@ -199,6 +201,8 @@ horz-margin = 20
 vert-margin = 12
 # whether to show clock
 show-clock = true
+# Select whole-book turns (true) or chapter turns (false) for the mini bar.
+book-turns = false
 
 # Override the refresh rates for individual file types.
 # [reader.refresh-rate.by-kind]

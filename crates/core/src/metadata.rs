@@ -219,6 +219,8 @@ pub struct ReaderInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub show_progress_bar: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub book_turns: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub font_family: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub font_size: Option<f32>,
@@ -289,6 +291,7 @@ impl Default for ReaderInfo {
             margin_width: None,
             screen_margin_width: None,
             show_progress_bar: None,
+            book_turns: None,
             font_family: None,
             font_size: None,
             font_weight: None,

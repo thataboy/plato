@@ -24,6 +24,7 @@ use super::html::css::CssParser;
 use super::html::xml::XmlParser;
 use crate::document::BYTES_PER_PAGE;
 pub(crate) mod cache;
+mod idle;
 use self::cache::{DiskCache, LayoutKey, PendingWrite};
 
 const VIEWER_STYLESHEET: &str = "css/epub.css";
@@ -211,7 +212,21 @@ impl EpubDocument {
 
     fn ensure_pages(&mut self, index: usize, start_offset: usize) {
         if self.layout_cancelled() { return; }
-        if self.cache.contains_key(&index) || self.load_cached_spine(index) { return; }
+        if self.cache.contains_key(&index) { return; }
+        // Background requests join an in-flight layout before checking disk.
+        let reservation = if self.cancel_token.is_some() {
+            self.disk_key().and_then(|key| {
+                let path = self.disk_cache.as_ref()?.entry_path(&key, index);
+                cache::Reservation::acquire(path, self.cancel_token.as_deref())
+            })
+        } else { None };
+        self.ensure_reserved_pages(index, start_offset, reservation);
+    }
+
+    fn ensure_reserved_pages(&mut self, index: usize, start_offset: usize,
+                             reservation: Option<cache::Reservation>) {
+        if self.layout_cancelled() { return; }
+        if self.load_cached_spine(index) { return; }
         if self.layout_cancelled() { return; }
         #[cfg(feature = "prefetch-profiling")]
         let started = std::time::Instant::now();
@@ -229,6 +244,7 @@ impl EpubDocument {
                 (&self.disk_cache, self.chapter_anchors.get(&index), self.content_start_anchors.get(&index)) {
                 let spine = &self.spine[index];
                 self.pending_writes.push(PendingWrite {
+                    reservation,
                     disk: disk.clone(), key, index, spine_path: spine.path.clone(),
                     spine_size: spine.size, pages: pages.clone(), anchors: anchors.clone(),
                     content_starts: starts.clone(),
@@ -1037,6 +1053,16 @@ impl Document for EpubDocument {
         }
     }
 
+    fn rendered_position(&self, offset: usize) -> Option<(usize, usize)> {
+        let (index, _) = self.vertebra_coordinates(offset)?;
+        Some((index, cached_page_index(self.cache.get(&index)?, offset)?))
+    }
+
+    fn cached_page_counts(&mut self) -> Option<Vec<usize>> {
+        let key = self.disk_key()?;
+        self.disk_cache.as_ref()?.read_counts(&key, self.spine.len())
+    }
+
     fn chapter_turns(&mut self, offset: usize, toc: &[TocEntry], max_extra_files: usize) -> Option<usize> {
         self.chapter_turns_impl(offset, toc, max_extra_files, true)
     }
@@ -1293,7 +1319,7 @@ impl Document for EpubDocument {
 
     fn flush_layout_cache(&mut self) {
         for job in self.pending_writes.drain(..) {
-            cache::queue_write(job);
+            cache::queue_write(job, self.cancel_token.is_some());
         }
     }
 
@@ -1450,8 +1476,7 @@ mod persistent_cache_tests {
 
     fn save_pending(doc: &mut EpubDocument) {
         for job in doc.pending_writes.drain(..) {
-            job.disk.write(&job.key, job.index, &job.spine_path,
-                job.spine_size, &job.pages, &job.anchors, &job.content_starts).unwrap();
+            job.write().unwrap();
         }
     }
 

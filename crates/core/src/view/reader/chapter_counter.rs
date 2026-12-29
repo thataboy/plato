@@ -1,10 +1,11 @@
-//! Chapter counts run on an independent document, never the reader's mutex.
+//! Chapter counts and whole-book pagination have independent lifetimes.
+//! Each uses an independent document, never the reader's mutex.
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 
-use crate::document::{Document, Location, TocEntry, open};
+use crate::document::{Document, Location, TocEntry, epub::EpubDocument};
 use crate::metadata::TextAlign;
 use crate::settings::DEFAULT_FONT_FAMILY;
 use crate::view::{Event, Hub, Id};
@@ -30,8 +31,9 @@ pub(super) struct Layout {
 }
 
 impl Layout {
-    fn open(&self) -> Option<Box<dyn Document>> {
-        let mut doc = open(&self.path)?;
+    pub(super) fn open(&self) -> Option<EpubDocument> {
+        let mut doc = EpubDocument::new(&self.path)
+            .map_err(|error| eprintln!("{}: {error:#}", self.path.display())).ok()?;
         doc.set_layout_cache_root(&self.cache_root);
         doc.layout(self.dims.0, self.dims.1, self.font_size, self.dpi);
         // Match Reader::new, including its default-margin behavior.
@@ -80,15 +82,22 @@ impl Worker {
                 document = request.layout.open();
                 layout = Some(request.layout.clone());
             }
-            document.as_mut().and_then(|doc| {
+            let result = document.as_mut().and_then(|doc| {
                 doc.set_layout_cancel_token(Some(cancel.clone()));
                 if !current() { return None; }
                 doc.resolve_location(Location::Exact(request.page))?;
                 if !current() { return None; }
-                let turns = doc.chapter_turns(request.page, &request.toc, request.extra_files);
-                if current() { doc.flush_layout_cache(); }
-                turns
-            })
+                doc.chapter_turns(request.page, &request.toc, request.extra_files)
+            });
+            // Even a cancelled count can have completed spines. Publish those
+            // and release their reservations before waiting for another request.
+            if let Some(doc) = &mut document { doc.flush_layout_cache(); }
+            // Release the temporary lookahead display lists on the Voyage.
+            if cfg!(all(target_arch = "arm", target_env = "musl")) {
+                document = None;
+                layout = None;
+            }
+            result
         })
     }
 

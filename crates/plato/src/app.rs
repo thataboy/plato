@@ -227,8 +227,20 @@ fn resume(id: TaskId, tasks: &mut Vec<Task>, view: &mut dyn View, hub: &Sender<E
             view.children_mut().remove(index);
             rq.add(RenderData::expose(rect, UpdateMode::Full));
         }
+        hub.send(Event::WakeUp).ok();
         hub.send(Event::ClockTick).ok();
         hub.send(Event::BatteryTick).ok();
+    }
+}
+
+fn suspend_views(view: &mut dyn View, history: &mut [HistoryItem], tx: &Sender<Event>,
+                 bus: &mut VecDeque<Event>, rq: &mut RenderQueue, context: &mut Context) {
+    view.handle_event(&Event::Suspend, tx, bus, rq, context);
+    // The book can be underneath a dictionary or system information screen.
+    for item in history {
+        if item.view.is::<Reader>() {
+            item.view.handle_event(&Event::Suspend, tx, bus, rq, context);
+        }
     }
 }
 
@@ -550,7 +562,7 @@ pub fn run() -> Result<(), Error> {
             match evt {
                 Event::Device(DeviceEvent::VoyageSleep) => {
                     if sleep_cycle.enter() {
-                        view.handle_event(&Event::Suspend, &tx, &mut bus, &mut rq, &mut context);
+                        suspend_views(view.as_mut(), &mut history, &tx, &mut bus, &mut rq, &mut context);
                         context.library.flush();
                         if let Err(error) = save_toml(&context.settings, Path::new(SETTINGS_PATH)) {
                             eprintln!("Voyage sleep settings save failed: {error:#}");
@@ -719,7 +731,7 @@ pub fn run() -> Result<(), Error> {
                         } else if tasks.iter().any(|task| task.id == TaskId::Suspend) {
                             resume(TaskId::Suspend, &mut tasks, view.as_mut(), &tx, &mut rq, &mut context);
                         } else {
-                            view.handle_event(&Event::Suspend, &tx, &mut bus, &mut rq, &mut context);
+                            suspend_views(view.as_mut(), &mut history, &tx, &mut bus, &mut rq, &mut context);
                             let interm = Intermission::new(context.fb.rect(), IntermKind::Suspend, &context);
                             rq.add(RenderData::new(interm.id(), *interm.rect(), UpdateMode::Full));
                             schedule_task(TaskId::PrepareSuspend, Event::PrepareSuspend,
@@ -743,7 +755,7 @@ pub fn run() -> Result<(), Error> {
                             continue;
                         }
 
-                        view.handle_event(&Event::Suspend, &tx, &mut bus, &mut rq, &mut context);
+                        suspend_views(view.as_mut(), &mut history, &tx, &mut bus, &mut rq, &mut context);
                         let interm = Intermission::new(context.fb.rect(), IntermKind::Suspend, &context);
                         rq.add(RenderData::new(interm.id(), *interm.rect(), UpdateMode::Full));
                         schedule_task(TaskId::PrepareSuspend, Event::PrepareSuspend,
@@ -1334,7 +1346,7 @@ pub fn run() -> Result<(), Error> {
                 }
                 let seconds = 60.0 * context.settings.auto_suspend;
                 if inactive_since.elapsed() > Duration::from_secs_f32(seconds) {
-                    view.handle_event(&Event::Suspend, &tx, &mut bus, &mut rq, &mut context);
+                    suspend_views(view.as_mut(), &mut history, &tx, &mut bus, &mut rq, &mut context);
                     let interm = Intermission::new(context.fb.rect(), IntermKind::Suspend, &context);
                     rq.add(RenderData::new(interm.id(), *interm.rect(), UpdateMode::Full));
                     schedule_task(TaskId::PrepareSuspend, Event::PrepareSuspend,

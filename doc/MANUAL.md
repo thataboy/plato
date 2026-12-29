@@ -125,7 +125,16 @@ Tap gestures by region:
 - *SWC* (South-West Corner): toggle the table of contents in normal mode, previous page in search mode.
 - *SEC* (South-East Corner): go to page in normal mode, next page in search mode.
 
-While reading epub or html, tap the bottom edge of the screen to toggle the progress bar.
+While reading EPUB or HTML, tap the bottom edge of the screen to toggle the progress bar.
+
+In an EPUB, tap the number at the right end of the mini progress bar to switch
+between turns left in the chapter (➤, the default) and turns left in the book
+(◆). Hold the number to make that choice the default for other books. Plato
+remembers a different choice for an individual book.
+
+You can also tap or hold the label while it shows `-- ➤` or `--- ◆`. The
+dashes remain until an exact count is available. Changing the counter leaves
+page numbers, bookmarks and the progress bar itself unchanged.
 
 Swipe west/east to go to the next/previous page.
 
@@ -176,20 +185,22 @@ Conversely, you can set all the above settings to use default values via the boo
 
 ## Bottom bar
 
-For EPUBs, the chapter count shows additional page turns to the chapter's last
-screen (zero on that screen). It stays blank when an exact count is unavailable.
-`chapter-endpoint-lookahead-files` under `[reader]` in `Settings.toml` limits extra
-pagination: the default is `3`; `0` uses existing page layouts only. The former
-`chapter-page-count-extra-files` name is still accepted. Continuation
-files and a file containing the next chapter's anchor share this allowance. If
-the whole required gap exceeds it, no extra files are paginated. Reflow clears
-page layouts, so the work may be repeated after changing reading settings.
-Counts that need extra files are calculated after the page is displayed, on a
-separate document worker. The count stays blank until ready, then the footer
-updates. The worker reuses its layouts while the book and reading settings stay
-the same; it never locks the document used for page navigation. Work for an
-older page or layout is cancelled, and its results are discarded. Background
-counting does not show the timer.
+The expanded bottom bar shows how many page turns remain in the current
+EPUB chapter. It shows zero on the last screen and leaves the count blank
+when the exact number is unknown. The mini progress bar shows dashes instead.
+
+Plato displays the page first, then calculates any missing chapter count
+in the background. In `Settings.toml`, `chapter-endpoint-lookahead-files`
+under `[reader]` limits how many extra files Plato can lay out for that count.
+The default is `3`. Set it to `0` to use existing layouts only. Continuation
+files and the file containing the next chapter's start share this allowance.
+If the gap exceeds it, the chapter counter skips the extra work. The former
+name `chapter-page-count-extra-files` is still accepted.
+
+By default, Plato also paginates the whole EPUB in the background. You can
+keep reading while it works. Changing the font size or other layout settings
+can require a new count. Set `idle-pagination = false` under `[reader]` to
+disable whole-book pagination independently of chapter lookahead.
 
 A centered timer sized to `max(screen width, screen height) / 15` appears before EPUB loading/navigation predicted to take
 roughly 150 ms or longer. The prediction uses uncached HTML size; actual time

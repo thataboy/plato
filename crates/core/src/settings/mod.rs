@@ -427,6 +427,7 @@ pub struct ProgressBarSettings {
     pub horz_margin: i32,
     pub vert_margin: i32,
     pub show_clock: bool,
+    pub book_turns: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -455,6 +456,7 @@ pub struct ReaderSettings {
     /// Maximum uncached continuation/boundary files to paginate for chapter turns (0 disables).
     #[serde(alias = "chapter-page-count-extra-files")]
     pub chapter_endpoint_lookahead_files: usize,
+    pub idle_pagination: bool,
     pub continuous_fit_to_width: bool,
     pub line_height_gradient: f32,
     pub ignore_document_css: bool,
@@ -540,6 +542,7 @@ impl Default for ProgressBarSettings {
             horz_margin: 20,
             vert_margin: 12,
             show_clock: true,
+            book_turns: false,
         }
     }
 }
@@ -587,6 +590,7 @@ impl Default for ReaderSettings {
             max_margin_width: DEFAULT_MARGIN_WIDTH.saturating_add(2),
             line_height: DEFAULT_LINE_HEIGHT,
             chapter_endpoint_lookahead_files: 3,
+            idle_pagination: true,
             continuous_fit_to_width: true,
             line_height_gradient: 0.1,
             ignore_document_css: false,
@@ -787,6 +791,8 @@ mod chapter_page_count_tests {
     fn continuation_budget_defaults_and_round_trips() {
         let defaults: ReaderSettings = toml::from_str("").unwrap();
         assert_eq!(defaults.chapter_endpoint_lookahead_files, 3);
+        assert!(defaults.idle_pagination);
+        assert!(!toml::from_str::<ReaderSettings>("idle-pagination = false").unwrap().idle_pagination);
         for limit in [0, 1, 4] {
             let settings: ReaderSettings = toml::from_str(&format!("chapter-endpoint-lookahead-files = {limit}")).unwrap();
             let saved = toml::to_string(&settings).unwrap();
