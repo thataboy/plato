@@ -4,10 +4,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, mpsc::{self, SyncSender}};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 use bincode::Options;
 use serde::{Deserialize, Serialize};
-use walkdir::WalkDir;
 use crate::document::html::engine::Page;
 use crate::metadata::TextAlign;
 use crate::helpers::{Fingerprint, Fp};
@@ -15,7 +14,10 @@ use crate::library::FAT32_EPOCH_FILENAME;
 
 use super::AnchorOffsets;
 
-const CACHE_FORMAT: u32 = 1;
+mod retention;
+use self::retention::prune;
+
+const CACHE_FORMAT: u32 = 2;
 const MAX_SPINE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_DECODED_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
@@ -58,6 +60,7 @@ impl Drop for Reservation {
 enum WriterJob {
     Save(PendingWrite),
     Finish(PathBuf, bool),
+    Used(DiskCache, u64, u64, bool),
 }
 
 fn available(root: &Path) -> io::Result<u64> {
@@ -73,7 +76,10 @@ fn budget(free: u64) -> u64 {
 // is full. The reader never waits for the channel or for filesystem I/O.
 pub(crate) fn finish_library(home: &Path, completed: bool) {
     let root = home.join(".layout-cache");
-    let job = WriterJob::Finish(root, completed);
+    queue_metadata(WriterJob::Finish(root, completed));
+}
+
+fn queue_metadata(job: WriterJob) {
     if let Err(mpsc::TrySendError::Full(job)) = writer().try_send(job) {
         std::thread::spawn(move || { writer().send(job).ok(); });
     }
@@ -107,7 +113,6 @@ impl FileStamp {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(super) struct LayoutKey {
     format: u32,
-    engine_version: String,
     word_size: u8,
     book_path: Vec<u8>,
     book_stamp: FileStamp,
@@ -121,7 +126,7 @@ pub(super) struct LayoutKey {
     pub hyphen_penalty: i32,
     pub stretch_tolerance_bits: u32,
     pub ignore_document_css: bool,
-    pub extra_css: Option<String>,
+    tweak_rules: Vec<u8>,
     pub font_family: Option<(String, String)>,
     resources: Vec<(Vec<u8>, FileStamp)>,
 }
@@ -137,26 +142,8 @@ impl LayoutKey {
         for path in [Path::new("css/epub.css"), Path::new("css/epub-user.css")] {
             if path.exists() { resources.push((path.as_os_str().as_bytes().to_vec(), FileStamp::read(path)?)); }
         }
-        let mut dirs = vec![PathBuf::from("fonts")];
-        if let Some((_, ref search_path)) = font_family {
-            let path = PathBuf::from(search_path);
-            if path != Path::new("fonts") { dirs.push(path); }
-        }
-        for dir in dirs {
-            if !dir.exists() { continue; }
-            for entry in WalkDir::new(dir) {
-                let entry = entry?;
-                let path = entry.path();
-                if !entry.file_type().is_file() || !matches!(path.extension().and_then(|e| e.to_str()), Some("ttf" | "otf")) {
-                    continue;
-                }
-                resources.push((path.as_os_str().as_bytes().to_vec(), FileStamp::read(path)?));
-            }
-        }
-        resources.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(Self {
             format: CACHE_FORMAT,
-            engine_version: env!("CARGO_PKG_VERSION").to_string(),
             word_size: std::mem::size_of::<usize>() as u8,
             book_path: book_path.as_os_str().as_bytes().to_vec(),
             book_stamp,
@@ -170,7 +157,10 @@ impl LayoutKey {
             hyphen_penalty,
             stretch_tolerance_bits: stretch_tolerance.to_bits(),
             ignore_document_css,
-            extra_css,
+            // Use the same parser as the renderer. Whitespace around rules
+            // and declarations is immaterial, descendant selectors are not.
+            tweak_rules: bincode::serialize(&super::CssParser::new(
+                extra_css.as_deref().unwrap_or_default()).parse().rules).map_err(io::Error::other)?,
             font_family,
             resources,
         })
@@ -258,6 +248,12 @@ fn writer() -> &'static SyncSender<WriterJob> {
             while let Ok(message) = receiver.recv() {
                 let job = match message {
                     WriterJob::Finish(root, completed) => { finish(&root, completed); continue; },
+                    WriterJob::Used(disk, id, when, opening) => {
+                        if let Err(error) = disk.mark_used(id, when, opening) {
+                            eprintln!("Cannot update EPUB cache history: {error}");
+                        }
+                        continue;
+                    },
                     WriterJob::Save(job) => job,
                 };
                 #[cfg(feature = "prefetch-profiling")]
@@ -338,7 +334,7 @@ impl DiskCache {
             if directory.exists() { fs::remove_dir_all(&legacy).ok(); }
             else { fs::rename(&legacy, &directory).ok(); }
         }
-        if directory.exists() {
+        if directory.exists() && !directory.join(path_marker(book_path)).exists() {
             fs::write(directory.join(path_marker(book_path)), book_path.as_os_str().as_bytes())?;
         }
         Ok(Self {
@@ -361,7 +357,7 @@ impl DiskCache {
     pub(super) fn read_counts(&self, key: &LayoutKey, len: usize) -> Option<Vec<usize>> {
         let path = self.counts_path(key);
         let bytes = len.checked_mul(4)?.checked_add(16)?;
-        let mut file = File::open(&path).ok()?;
+        let mut file = File::open(path).ok()?;
         if file.metadata().ok()?.len() != bytes as u64 { return None; }
         let mut data = vec![0; bytes];
         std::io::Read::read_exact(&mut file, &mut data).ok()?;
@@ -372,8 +368,6 @@ impl DiskCache {
         let counts: Vec<_> = body[8..].chunks_exact(4)
             .map(|n| u32::from_le_bytes(n.try_into().unwrap()) as usize).collect();
         if counts.contains(&0) { return None; }
-        OpenOptions::new().write(true).open(path)
-            .and_then(|f| f.set_modified(SystemTime::now())).ok();
         Some(counts)
     }
 
@@ -428,8 +422,6 @@ impl DiskCache {
             fs::remove_file(&path).ok();
             return None;
         }
-        OpenOptions::new().write(true).open(&path)
-            .and_then(|f| f.set_modified(SystemTime::now())).ok();
         Some(LoadedSpine { pages: entry.pages, anchors: entry.anchors, content_starts: entry.content_starts })
     }
 
@@ -451,7 +443,7 @@ impl DiskCache {
             dirty.insert(root.to_owned());
             return Err(io::Error::other("low disk space, skipping layout cache write"));
         }
-        fs::write(self.directory.join(path_marker(&self.book_path)), self.book_path.as_os_str().as_bytes())?;
+        self.ensure_marker()?;
         let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let temp = self.directory.join(format!("{index}.{}.{}.tmp", std::process::id(), sequence));
         let result = (|| {
@@ -482,26 +474,6 @@ impl DiskCache {
     }
 }
 
-fn prune(root: &Path, limit: u64) {
-    let mut files = Vec::new();
-    let mut total = 0;
-    for entry in WalkDir::new(root).min_depth(2).into_iter().filter_map(Result::ok) {
-        if !entry.file_type().is_file() || !matches!(entry.path().extension().and_then(|x| x.to_str()), Some("zst" | "counts")) {
-            continue;
-        }
-        if let Ok(metadata) = entry.metadata() {
-            total += metadata.len();
-            files.push((metadata.modified().unwrap_or(UNIX_EPOCH), metadata.len(), entry.into_path()));
-        }
-    }
-    if total <= limit { return; }
-    files.sort_unstable_by_key(|(modified, _, _)| *modified);
-    for (_, size, path) in files {
-        if total <= limit { break; }
-        if fs::remove_file(path).is_ok() { total -= size; }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -526,25 +498,27 @@ mod tests {
     }
 
     #[test]
+    fn layout_key_uses_parsed_rules_and_ignores_font_inventory() {
+        let dir = std::env::temp_dir().join(format!("plato-font-inventory-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let key = |css: &str| LayoutKey::new(Path::new("test.epub"),
+            FileStamp { len: 42, seconds: 1, nanos: 0 }, (800, 600), 300, 11.0, [2; 4],
+            TextAlign::Justify, 1.2, 20, 2.0, false, Some(css.to_owned()),
+            Some(("Reader".to_owned(), dir.to_string_lossy().into_owned()))).unwrap();
+        let original = key("\np.note { color: red; }\n");
+        fs::write(dir.join("Unrelated.ttf"), b"added").unwrap();
+        assert_eq!(original, key("p.note{color:red}"));
+        assert_ne!(original, key("p .note { color: red; }"));
+        assert_ne!(original, key("p.note { color: blue; }"));
+        assert_ne!(key(r#"p { font-family: "A B" }"#), key(r#"p { font-family: "AB" }"#));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn budget_is_capped_and_uses_exact_percentage() {
         assert_eq!(budget(0), 0);
         assert_eq!(budget(1000), 330);
         assert_eq!(budget(u64::MAX), 512 * 1024 * 1024);
     }
 
-    #[test]
-    fn prune_preserves_recent_files_and_book_markers() {
-        let root = std::env::temp_dir().join(format!("plato-prune-{}", std::process::id()));
-        let dir = root.join("book");
-        fs::create_dir_all(&dir).unwrap();
-        let old = dir.join("old.zst");
-        let new = dir.join("new.zst");
-        fs::write(&old, [1; 10]).unwrap();
-        File::open(&old).unwrap().set_modified(UNIX_EPOCH + Duration::from_secs(1)).unwrap();
-        fs::write(&new, [2; 10]).unwrap();
-        fs::write(dir.join(".path"), [3; 20]).unwrap();
-        prune(&root, 10);
-        assert!(!old.exists() && new.exists() && dir.join(".path").exists());
-        fs::remove_dir_all(root).unwrap();
-    }
 }

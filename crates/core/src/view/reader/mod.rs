@@ -730,7 +730,7 @@ impl Reader {
             ignore_document_css: self.ignore_document_css,
             // Match set_extra_css!, including its uppercase default placeholders.
             extra_css: reader.and_then(|r| r.extra_css.as_ref()).map(|css| {
-                css.replace("%FONTSIZE%", &format!("{:.1}pt", defaults.font_size))
+                css.trim().replace("%FONTSIZE%", &format!("{:.1}pt", defaults.font_size))
                     .replace("%LINEHEIGHT%", &format!("{:.3}em", defaults.line_height))
                     .replace("%TEXTALIGN%", &defaults.text_align.to_string().to_lowercase())
             }).unwrap_or_default(),
@@ -738,9 +738,12 @@ impl Reader {
         if self.chapter_count_layout.as_ref() != Some(&layout) {
             self.pagination = None;
             self.book_turns = pagination::BookTurns::default();
-            if let Some(counts) = self.doc.lock().unwrap().cached_page_counts() {
+            let mut doc = self.doc.lock().unwrap();
+            doc.record_layout_use(self.chapter_count_layout.is_none());
+            if let Some(counts) = doc.cached_page_counts() {
                 self.book_turns.set_counts(&counts);
             }
+            drop(doc);
             self.chapter_count_layout = Some(layout);
             self.chapter_counts.clear();
             self.chapter_count_page = None;
@@ -3312,8 +3315,10 @@ impl Reader {
                           css,
                           if css.ends_with('}') {""} else {"}"});
             if let Some(ref old_css) = r.extra_css {
-                css = str::replacen(old_css, &css, "", 1) + &css;
+                // Include the first rule when moving a repeated tweak to the end.
+                css = format!("\n{}", old_css.trim()).replacen(&css, "", 1) + &css;
             }
+            let css = css.trim();
             r.extra_css = Some(css.to_string());
             set_extra_css!(doc, css, &context.settings);
             dirty = true;
@@ -3864,6 +3869,7 @@ impl Reader {
 
     fn quit(&mut self, context: &mut Context) {
         self.pagination = None;
+        self.book_turns.end_preview();
         self.chapter_count_worker = None;
         if let Some(layout) = &self.chapter_count_layout {
             crate::document::epub::cache::finish_library(&layout.cache_root, false);
@@ -4396,6 +4402,7 @@ impl View for Reader {
                 }
 
                 if self.on_turn_label(center, &mut context.fonts) {
+                    self.book_turns.end_preview();
                     self.progress_bar.book_turns = !self.progress_bar.book_turns;
                     self.refresh_footer(rq);
                     return true;
@@ -4621,6 +4628,7 @@ impl View for Reader {
             },
             Event::Gesture(GestureEvent::HoldFingerShort(center, id)) if self.rect.includes(center) => {
                 if self.on_turn_label(center, &mut context.fonts) {
+                    if self.book_turns.end_preview() { self.refresh_footer(rq); }
                     let book = self.progress_bar.book_turns;
                     context.settings.reader.progress_bar.book_turns = book;
                     let unit = if book { "book" } else { "chapter" };
@@ -4774,8 +4782,19 @@ impl View for Reader {
                 if reader != self.id || self.pagination.as_ref().map(|pass| pass.id) != Some(id) {
                     return true;
                 }
+                let newly_counted = !self.book_turns.has_counts();
                 self.book_turns.set_counts(counts);
-                if self.progress_bar.book_turns && self.has_progress_bar() {
+                if newly_counted && self.has_progress_bar() && self.book_turns.turns().is_some() {
+                    if !self.progress_bar.book_turns {
+                        self.book_turns.preview(hub.clone(), reader, id);
+                    }
+                    self.refresh_footer(rq);
+                }
+                true
+            },
+            Event::EndBookTurnsPreview(reader, id) => {
+                if reader == self.id && self.pagination.as_ref().map(|pass| pass.id) == Some(id)
+                    && self.book_turns.end_preview() && self.has_progress_bar() {
                     self.refresh_footer(rq);
                 }
                 true
@@ -4791,7 +4810,7 @@ impl View for Reader {
                         let (title, remain) = self.chapter_info();
                         let bottom_bar = self.children[index].as_mut().downcast_mut::<BottomBar>().unwrap();
                         bottom_bar.update_chapter_label(title, remain, rq);
-                    } else if self.has_progress_bar() && !self.progress_bar.book_turns {
+                    } else if self.has_progress_bar() && !self.book_turns.showing_book(self.progress_bar.book_turns) {
                         self.refresh_footer(rq);
                     }
                 }
@@ -5915,12 +5934,13 @@ impl View for Reader {
                     &BorderSpec { thickness: 0, color: GRAY10 },
                     &|x, _| if x < page_size { GRAY03 } else { GRAY10 });
             let label = if self.info.file.kind == "epub" {
-                let turns = if pb.book_turns {
+                let book = self.book_turns.showing_book(pb.book_turns);
+                let turns = if book {
                     self.book_turns.turns()
                 } else {
                     self.chapter_counts.get(&self.current_page).copied().flatten()
                 };
-                pagination::turn_label(pb.book_turns, turns)
+                pagination::turn_label(book, turns)
             } else {
                 self.chapter_info().1.map(|r| format!("{r:.1} ➤")).unwrap_or_default()
             };

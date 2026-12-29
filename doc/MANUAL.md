@@ -133,8 +133,11 @@ between turns left in the chapter (➤, the default) and turns left in the book
 remembers a different choice for an individual book.
 
 You can also tap or hold the label while it shows `-- ➤` or `--- ◆`. The
-dashes remain until an exact count is available. Changing the counter leaves
-page numbers, bookmarks and the progress bar itself unchanged.
+dashes remain until an exact count is available. In chapter mode, the mini
+bar shows the book count for three seconds when Plato finishes calculating
+it, then returns to the chapter count. Reopening a book with a saved count
+skips the preview. Changing the counter leaves page numbers, bookmarks and
+the progress bar itself unchanged.
 
 Swipe west/east to go to the next/previous page.
 
@@ -197,10 +200,20 @@ files and the file containing the next chapter's start share this allowance.
 If the gap exceeds it, the chapter counter skips the extra work. The former
 name `chapter-page-count-extra-files` is still accepted.
 
-By default, Plato also paginates the whole EPUB in the background. You can
-keep reading while it works. Changing the font size or other layout settings
-can require a new count. Set `idle-pagination = false` under `[reader]` to
-disable whole-book pagination independently of chapter lookahead.
+By default, Plato starts paginating the whole EPUB in the background as soon
+as it displays the first page. Changing the font size or another layout setting
+stops that work and starts a pass for the new layout. Plato can reuse files
+it finished before the change. Set `idle-pagination = false` under `[reader]`
+to disable whole-book pagination independently of chapter lookahead.
+
+Plato keeps the five most recently used layouts per book, including partial
+layouts. When the library cache exceeds 512 MiB or 33% of free space, Plato
+removes cached layouts one book at a time, starting with the book you opened
+least recently. This leaves your books, bookmarks and reading positions intact.
+
+After replacing fonts or when an update’s release notes call for it, clear
+the layout cache. With Plato closed or in USB sharing mode, delete the hidden
+`.layout-cache` folder inside the library. Plato rebuilds it as you read.
 
 A centered timer sized to `max(screen width, screen height) / 15` appears before EPUB loading/navigation predicted to take
 roughly 150 ms or longer. The prediction uses uncached HTML size; actual time

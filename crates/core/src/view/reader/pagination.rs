@@ -5,12 +5,12 @@ use crate::view::{Hub, Id, ID_FEEDER};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(super) struct Pass {
     pub id: Id,
     cancel: Arc<AtomicBool>,
-    // Disconnect on drop to wake a delayed start or retry immediately.
+    // Disconnect on drop to wake a pending retry immediately.
     _wake: mpsc::Sender<()>,
 }
 
@@ -23,39 +23,33 @@ impl Drop for Pass {
 impl Pass {
     pub fn start(reader: Id, hub: Hub, layout: Layout, page: usize) -> Self {
         let id = ID_FEEDER.next();
-        Self::spawn(
-            id,
-            Duration::from_secs(3),
-            Duration::from_secs(10),
-            move |cancel| {
-                let Some(mut doc) = layout.open() else {
-                    return false;
-                };
-                doc.set_layout_cancel_token(Some(cancel.clone()));
-                let counts = doc.paginate_idle(page);
-                drop(doc);
-                let cancelled = cancel.load(Ordering::Relaxed);
-                epub::cache::finish_library(&layout.cache_root, counts.is_some());
-                if cancelled {
-                    return true;
-                }
-                let Some(counts) = counts else {
-                    return false;
-                };
-                hub.send(crate::view::Event::PaginationFinished(
-                    reader,
-                    id,
-                    counts.into(),
-                ))
-                .ok();
-                true
-            },
-        )
+        Self::spawn(id, Duration::from_secs(10), move |cancel| {
+            let Some(mut doc) = layout.open() else {
+                return false;
+            };
+            doc.set_layout_cancel_token(Some(cancel.clone()));
+            let counts = doc.paginate_idle(page);
+            drop(doc);
+            let cancelled = cancel.load(Ordering::Relaxed);
+            epub::cache::finish_library(&layout.cache_root, counts.is_some());
+            if cancelled {
+                return true;
+            }
+            let Some(counts) = counts else {
+                return false;
+            };
+            hub.send(crate::view::Event::PaginationFinished(
+                reader,
+                id,
+                counts.into(),
+            ))
+            .ok();
+            true
+        })
     }
 
     fn spawn(
         id: Id,
-        delay: Duration,
         mut retry: Duration,
         mut attempt: impl FnMut(&Arc<AtomicBool>) -> bool + Send + 'static,
     ) -> Self {
@@ -71,14 +65,12 @@ impl Pass {
             unsafe {
                 libc::nice(10);
             }
-            let mut wait = delay;
-            while receiver.recv_timeout(wait) == Err(mpsc::RecvTimeoutError::Timeout) {
-                if cancel.load(Ordering::Relaxed) || attempt(&cancel) {
-                    break;
-                }
+            while !cancel.load(Ordering::Relaxed) && !attempt(&cancel) {
                 // A transient open/write failure should not require another page turn.
                 // Back off for persistent failures such as a full filesystem.
-                wait = retry;
+                if receiver.recv_timeout(retry) != Err(mpsc::RecvTimeoutError::Timeout) {
+                    break;
+                }
                 retry = (retry * 2).min(Duration::from_secs(120));
             }
         });
@@ -99,10 +91,37 @@ pub(super) fn turn_label(book: bool, turns: Option<usize>) -> String {
 #[derive(Default)]
 pub(super) struct BookTurns {
     remaining: Vec<usize>,
+    preview_until: Option<Instant>,
     pub position: Option<(usize, usize)>,
 }
 
 impl BookTurns {
+    pub fn has_counts(&self) -> bool {
+        !self.remaining.is_empty()
+    }
+
+    pub fn preview(&mut self, hub: Hub, reader: Id, pass: Id) {
+        let duration = Duration::from_secs(3);
+        self.preview_until = Some(Instant::now() + duration);
+        thread::spawn(move || {
+            thread::sleep(duration);
+            hub.send(crate::view::Event::EndBookTurnsPreview(reader, pass))
+                .ok();
+        });
+    }
+
+    pub fn end_preview(&mut self) -> bool {
+        self.preview_until.take().is_some()
+    }
+
+    pub fn showing_book(&self, selected: bool) -> bool {
+        // The expiry event may be delivered while another view is on top.
+        selected
+            || self
+                .preview_until
+                .is_some_and(|until| Instant::now() < until)
+    }
+
     pub fn set_counts(&mut self, counts: &[usize]) {
         self.remaining.clear();
         let mut sum = 0usize;
@@ -158,7 +177,7 @@ mod tests {
     fn retries_without_navigation_until_complete() {
         let (tx, rx) = mpsc::channel();
         let mut attempts = 0;
-        let _pass = Pass::spawn(42, Duration::ZERO, Duration::from_millis(1), move |_| {
+        let _pass = Pass::spawn(42, Duration::from_millis(1), move |_| {
             attempts += 1;
             tx.send(attempts).unwrap();
             attempts == 3
@@ -175,7 +194,7 @@ mod tests {
     #[test]
     fn dropping_layout_cancels_work_and_pending_retries() {
         let (tx, rx) = mpsc::channel();
-        let pass = Pass::spawn(42, Duration::ZERO, Duration::from_secs(60), move |cancel| {
+        let pass = Pass::spawn(42, Duration::from_secs(60), move |cancel| {
             tx.send(cancel.clone()).unwrap();
             false
         });

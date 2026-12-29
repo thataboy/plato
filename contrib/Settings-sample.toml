@@ -119,7 +119,7 @@ max-trash-size = 33_554_432
 # 0 uses existing pagination only. If the entire gap exceeds this budget, the
 # chapter counter skips lookahead. Whole-book pagination is independent.
 chapter-endpoint-lookahead-files = 3
-# Start filling the EPUB layout cache three seconds after opening or reflowing the book.
+# Paginate the EPUB in the background as soon as the first page is displayed.
 idle-pagination = true
 # How to react when a book is finished.
 # Possible values: "notify", "close".

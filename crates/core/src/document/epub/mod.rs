@@ -164,6 +164,14 @@ impl EpubDocument {
         self.pending_writes.clear();
     }
 
+    fn resolved_css(&self) -> Option<String> {
+        self.extra_css.as_ref().map(|text| {
+            text.replace("%fontsize%", &format!("{:.1}pt", self.engine.font_size))
+                .replace("%lineheight%", &format!("{:.3}em", self.engine.line_height))
+                .replace("%textalign%", &self.engine.text_align.to_string().to_lowercase())
+        })
+    }
+
     fn disk_key(&mut self) -> Option<LayoutKey> {
         let disk = self.disk_cache.as_ref()?;
         if self.layout_key.is_none() {
@@ -173,7 +181,7 @@ impl EpubDocument {
                 [margin.top, margin.right, margin.bottom, margin.left],
                 self.engine.text_align, self.engine.line_height,
                 self.engine.hyphen_penalty, self.engine.stretch_tolerance,
-                self.ignore_document_css, self.extra_css.clone(), self.font_family.clone());
+                self.ignore_document_css, self.resolved_css(), self.font_family.clone());
             match key {
                 Ok(key) => self.layout_key = Some(key),
                 Err(error) => {
@@ -585,10 +593,7 @@ impl EpubDocument {
             stylesheet.append(&mut inner_css, true);
         }
 
-        if let Some(ref text) = self.extra_css {
-            let text = text.replace("%fontsize%", &format!("{:.1}pt", self.engine.font_size))
-                           .replace("%lineheight%", &format!("{:.3}em", self.engine.line_height))
-                           .replace("%textalign%", &self.engine.text_align.to_string().to_lowercase());
+        if let Some(text) = self.resolved_css() {
             let mut css = CssParser::new(&text).parse();
             stylesheet.append(&mut css, true);
         }
@@ -1317,6 +1322,14 @@ impl Document for EpubDocument {
         self.layout_key = None;
     }
 
+    fn record_layout_use(&mut self, opening: bool) {
+        if let Some(key) = self.disk_key() {
+            if let Some(disk) = &self.disk_cache {
+                disk.record_use(&key, opening);
+            }
+        }
+    }
+
     fn flush_layout_cache(&mut self) {
         for job in self.pending_writes.drain(..) {
             cache::queue_write(job, self.cancel_token.is_some());
@@ -1369,6 +1382,7 @@ impl Document for EpubDocument {
     }
 
     fn set_extra_css(&mut self, text: &str) {
+        let text = text.trim();
         self.extra_css = if !text.is_empty() {
             Some(text.to_string())
         } else {

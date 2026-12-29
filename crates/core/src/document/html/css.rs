@@ -1,14 +1,14 @@
 use fxhash::FxHashSet;
 use super::style::StyleSheet;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct Selector {
     pub simple_selectors: Vec<SimpleSelector>,
     pub combinators: Vec<Combinator>,
     pub first_letter: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct SimpleSelector {
     pub tag_name: Option<String>,
     pub classes: FxHashSet<String>,
@@ -17,19 +17,19 @@ pub struct SimpleSelector {
     pub id: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct Attribute {
     pub name: String,
     pub operator: AttributeOperator,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub enum PseudoClass {
     FirstChild,
     LastChild,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub enum AttributeOperator {
     // `[attr]`
     Exists,
@@ -41,7 +41,7 @@ pub enum AttributeOperator {
     StartsWith(String),
 }
 
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, serde::Serialize)]
 pub enum Combinator {
     None,
     // a > b
@@ -93,7 +93,7 @@ impl Selector {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct Declaration {
     pub name: String,
     pub value: String,
@@ -110,7 +110,7 @@ impl Default for Declaration {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct Rule {
     pub selector: Selector,
     pub declarations: Vec<Declaration>,

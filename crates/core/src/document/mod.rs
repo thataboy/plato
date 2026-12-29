@@ -112,6 +112,7 @@ pub trait Document: Send+Sync {
 
     fn pixmap(&mut self, loc: Location, scale: f32, samples: usize) -> Option<(Pixmap, usize)>;
     fn set_layout_cache_root(&mut self, _root: &Path) {}
+    fn record_layout_use(&mut self, _opening: bool) {}
     fn flush_layout_cache(&mut self) {}
     /// Speculative navigation may decline work that would delay foreground use.
     fn prefetch_neighbor(&mut self, loc: Location) -> Option<usize> { self.resolve_location(loc) }

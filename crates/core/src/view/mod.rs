@@ -386,6 +386,7 @@ pub enum Event {
     ComputeChapterTurns(Id, Id, usize, bool),
     ChapterTurnsReady(Id, Id, usize, Option<usize>),
     PaginationFinished(Id, Id, std::sync::Arc<[usize]>),
+    EndBookTurnsPreview(Id, Id),
     Update(UpdateMode),
     RefreshBookPreview(PathBuf, Option<PathBuf>),
     Invalid(PathBuf),
