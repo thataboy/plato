@@ -1,6 +1,6 @@
 pub mod search_results;
 use self::search_results::{Hit, SearchResults};
-use self::toc_view::TocView;
+use self::toc_view::{TocView, Numbers};
 mod tool_bar;
 mod scrubber;
 mod bottom_bar;
@@ -456,8 +456,6 @@ impl Reader {
                 });
             }
 
-            println!("{}", info.file.path.display());
-
             hub.send(Event::Update(UpdateMode::Full)).ok();
 
             Some(Reader {
@@ -662,7 +660,7 @@ impl Reader {
         self.text.insert(location, words);
     }
 
-    fn chapter(&self) -> Ref<Chapter> {
+    fn chapter(&self) -> Ref<'_, Chapter> {
         #[cfg(feature = "page-profiling")]
         let _profile = crate::tap_profile::stage("reader chapter progress");
         {
@@ -695,16 +693,41 @@ impl Reader {
         self.chapter.borrow()
     }
 
+    fn current_chapter_turns(&self) -> Option<usize> {
+        self.book_turns.chapter_turns().or_else(|| {
+            self.chapter_counts.get(&self.current_page).copied().flatten()
+        })
+    }
+
     fn chapter_info(&self) -> (String, Option<f32>) {
         let chapter = self.chapter();
         let title = chapter.title.clone();
         if self.info.file.kind == "epub" {
             // Rendering only reads published counts; it never waits for the worker.
-            let remain = self.chapter_counts.get(&self.current_page).copied().flatten()
+            let remain = self.current_chapter_turns()
                 .map(|turns| turns as f32);
             (title, remain)
         } else {
             (title, Some(if self.synthetic { chapter.remain * self.font_size / 6.0 } else { chapter.remain }))
+        }
+    }
+
+    fn refresh_chapter_label(&mut self, rq: &mut RenderQueue) {
+        if let Some(index) = locate::<BottomBar>(self) {
+            let (title, remain) = self.chapter_info();
+            let bottom_bar = self.children[index].as_mut().downcast_mut::<BottomBar>().unwrap();
+            bottom_bar.update_chapter_label(title, remain, rq);
+        }
+    }
+
+    fn load_page_index(&mut self) {
+        let index = {
+            // Resolving the current chapter takes the document lock itself.
+            let chapter = self.chapter();
+            self.doc.lock().unwrap().cached_page_index(chapter.toc.as_deref().unwrap_or_default())
+        };
+        if let Some(index) = index {
+            self.book_turns.set_index(&index);
         }
     }
 
@@ -738,33 +761,31 @@ impl Reader {
         if self.chapter_count_layout.as_ref() != Some(&layout) {
             self.pagination = None;
             self.book_turns = pagination::BookTurns::default();
-            let mut doc = self.doc.lock().unwrap();
-            doc.record_layout_use(self.chapter_count_layout.is_none());
-            if let Some(counts) = doc.cached_page_counts() {
-                self.book_turns.set_counts(&counts);
-            }
-            drop(doc);
+            *self.chapter.borrow_mut() = Chapter::default();
+            self.doc.lock().unwrap().record_layout_use(self.chapter_count_layout.is_none());
+            self.load_page_index();
             self.chapter_count_layout = Some(layout);
             self.chapter_counts.clear();
             self.chapter_count_page = None;
             self.chapter_count_generation = ID_FEEDER.next();
             if let Some(worker) = &self.chapter_count_worker { worker.invalidate(); }
-            *self.chapter.borrow_mut() = Chapter::default();
         }
+        self.book_turns.position = self.doc.lock().unwrap().rendered_position(self.current_page);
         // Counts available from foreground layouts remain immediate. Zero extra
         // files guarantees this cannot paginate a continuation or boundary file.
-        let (turns, pending, position) = {
+        let (turns, pending) = if self.book_turns.chapter_turns().is_some() {
+            (None, 0)
+        } else {
             let chapter = self.chapter();
             let mut doc = self.doc.lock().unwrap();
             let turns = chapter.toc.as_ref().and_then(|toc| doc.chapter_turns(self.current_page, toc, 0));
-            let pending = if turns.is_none() && self.chapter_endpoint_lookahead_files > 0 {
+            let pending = if !defaults.idle_pagination && turns.is_none() && self.chapter_endpoint_lookahead_files > 0 {
                 chapter.toc.as_ref().map_or(0, |toc| {
                     doc.pending_layout_bytes(Location::Exact(self.current_page), toc, self.chapter_endpoint_lookahead_files)
                 })
             } else { 0 };
-            (turns, pending, doc.rendered_position(self.current_page))
+            (turns, pending)
         };
-        self.book_turns.position = position;
         if let Some(turns) = turns {
             self.chapter_counts.insert(self.current_page, Some(turns));
         }
@@ -772,17 +793,57 @@ impl Reader {
             self.chapter_count_generation = ID_FEEDER.next();
             self.chapter_count_page = Some(self.current_page);
             if let Some(worker) = &self.chapter_count_worker { worker.invalidate(); }
-            let count = pending > 0 && !self.chapter_counts.contains_key(&self.current_page);
-            if count || (defaults.idle_pagination && self.pagination.is_none()) {
+            let needs_lookahead = pending > 0 && !self.chapter_counts.contains_key(&self.current_page);
+            if let Some(pass) = &self.pagination {
+                pass.prioritize(self.pagination_focus());
+            } else if needs_lookahead || (defaults.idle_pagination && !self.book_turns.has_chapter_index()) {
                 // This queued event is handled only after this update's render
                 // queue has been processed and its page submitted to the panel.
-                hub.send(Event::ComputeChapterTurns(self.id, self.chapter_count_generation, self.current_page, count)).ok();
+                hub.send(Event::StartPagination(self.id, self.chapter_count_generation, self.current_page)).ok();
             }
         }
     }
 
+    fn start_pagination(&mut self, hub: &Hub, context: &Context) {
+        let Some(layout) = self.chapter_count_layout.clone() else { return };
+        let whole_book = context.settings.reader.idle_pagination;
+        // Recheck after page submission. A completed index needs no file
+        // scan, and navigation repairs individual display lists on demand.
+        if whole_book {
+            if self.pagination.is_some() || self.book_turns.has_chapter_index() { return; }
+        } else if self.chapter_counts.contains_key(&self.current_page) {
+            return;
+        }
+        let toc = self.chapter().toc.clone().unwrap_or_default();
+        if whole_book {
+            self.pagination = Some(pagination::Pass::start(
+                self.id, hub.clone(), layout, self.pagination_focus(), toc,
+            ));
+        } else {
+            let worker = self.chapter_count_worker.get_or_insert_with(|| {
+                chapter_counter::Worker::new(self.id, hub.clone())
+            });
+            worker.request(chapter_counter::Request {
+                generation: self.chapter_count_generation,
+                page: self.current_page,
+                layout, toc,
+                extra_files: self.chapter_endpoint_lookahead_files,
+            });
+        }
+    }
+
+    fn pagination_focus(&self) -> pagination::Focus {
+        pagination::Focus {
+            generation: self.chapter_count_generation,
+            page: self.current_page,
+            position: self.book_turns.position,
+            needs_count: self.current_chapter_turns().is_none(),
+        }
+    }
+
     fn carry_chapter_count(&mut self, from: usize, to: usize, dir: CycleDir) {
-        if self.info.file.kind != "epub" || from == to || self.chapter_counts.contains_key(&to) {
+        if self.info.file.kind != "epub" || from == to || self.book_turns.chapter_turns().is_some()
+            || self.chapter_counts.contains_key(&to) {
             return;
         }
         let Some(Some(turns)) = self.chapter_counts.get(&from).copied() else { return };
@@ -1623,6 +1684,7 @@ impl Reader {
         let font_size = self.font_size;
         let show_progress = self.progress_bar.enabled;
         let doc2 = Arc::clone(&self.doc);
+        let epub_layout = self.chapter_count_layout.clone();
         let running = Arc::clone(&s.running);
         let search_direction = self.search_direction;
         let pages_count = self.pages_count;
@@ -1633,7 +1695,14 @@ impl Reader {
         thread::spawn(move || {
             // File searches own their layout engine: scanning must never hold the
             // document mutex used by interactive navigation and page rendering.
-            let independent = open(&path).map(|mut doc| {
+            let cached = epub_layout.and_then(|layout| layout.open()).map(|mut doc| {
+                doc.prepare_for_search();
+                Arc::new(Mutex::new(Box::new(doc) as Box<dyn Document>))
+            });
+            let fast_scan = cached.is_some();
+            #[cfg(target_os = "linux")]
+            if fast_scan { unsafe { libc::nice(10); } }
+            let independent = cached.or_else(|| open(&path).map(|mut doc| {
                 let defaults = &settings.reader;
                 doc.layout(dims.0, dims.1, font_size, CURRENT_DEVICE.dpi);
                 doc.set_margin_width(reader.margin_width.unwrap_or(defaults.margin_width), synthetic && show_progress);
@@ -1646,7 +1715,7 @@ impl Reader {
                 doc.set_ignore_document_css(defaults.ignore_document_css);
                 if let Some(ref css) = reader.extra_css { set_extra_css!(doc, css, &settings); }
                 Arc::new(Mutex::new(doc))
-            });
+            }));
             let doc2 = independent.unwrap_or(doc2);
             let toc = doc2.lock().unwrap().toc().unwrap_or_default();
             let mut results_count = 0;
@@ -1703,7 +1772,7 @@ impl Reader {
                                 let chapter = doc.chapter(location, &toc).map(|(c, _, _)| c.title.clone()).unwrap_or_else(|| "Book".into());
                                 let before: String = text[..m.start()].chars().rev().take(55).collect::<String>().chars().rev().collect();
                                 let after: String = text[m.end()..].chars().take(70).collect();
-                                let position = if synthetic { format!("p. {:.1}", location as f32 / BYTES_PER_PAGE as f32) } else { format!("p. {}", location+1) };
+                                let position = if synthetic { format!("ℓ {}", crate::view::page_label::location_label(location)) } else { format!("p. {}", location+1) };
                                 while !delivery_ready.load(AtomicOrdering::Acquire) && running.load(AtomicOrdering::Relaxed) {
                                     thread::sleep(std::time::Duration::from_millis(10));
                                 }
@@ -1726,8 +1795,10 @@ impl Reader {
                     break;
                 }
                 drop(doc);
-                // Give interactive navigation a chance to acquire the document.
-                thread::sleep(std::time::Duration::from_millis(15));
+                // An independent EPUB scan never competes for the reader's mutex.
+                if !fast_scan {
+                    thread::sleep(std::time::Duration::from_millis(15));
+                }
             }
 
             running.store(false, AtomicOrdering::Relaxed);
@@ -3689,8 +3760,14 @@ impl Reader {
             .filter(|toc| !toc.is_empty())?;
         let current_index = self.doc.lock().unwrap().chapter(self.current_page, &toc)
             .map_or(usize::MAX, |(entry, _, _)| entry.index);
-        let show_page_numbers = matches!(self.info.file.kind.as_str(), "pdf" | "djvu" | "djv");
-        Some(TocView::new(self.rect, &toc, current_index, show_page_numbers))
+        let numbers = if self.synthetic {
+            Numbers::Locations(Arc::downgrade(&self.doc))
+        } else if matches!(self.info.file.kind.as_str(), "pdf" | "djvu" | "djv") {
+            Numbers::Pages
+        } else {
+            Numbers::None
+        };
+        Some(TocView::new(self.rect, &toc, current_index, numbers))
     }
 
     pub fn open_toc_on_first_open(&mut self) {
@@ -3872,7 +3949,7 @@ impl Reader {
         self.book_turns.end_preview();
         self.chapter_count_worker = None;
         if let Some(layout) = &self.chapter_count_layout {
-            crate::document::epub::cache::finish_library(&layout.cache_root, false);
+            crate::document::epub::cache::finish_library(&layout.cache_root);
         }
         self.chapter_count_page = None;
         self.chapter_count_generation = ID_FEEDER.next();
@@ -4756,36 +4833,26 @@ impl View for Reader {
                 }
                 true
             },
-            Event::ComputeChapterTurns(reader, generation, page, count) => {
+            Event::StartPagination(reader, generation, page) => {
                 if reader == self.id && generation == self.chapter_count_generation && page == self.current_page {
-                    if let Some(layout) = self.chapter_count_layout.clone() {
-                        if context.settings.reader.idle_pagination && self.pagination.is_none() {
-                            self.pagination = Some(pagination::Pass::start(self.id, hub.clone(), layout.clone(), page));
-                        }
-                        let toc = if count && !self.chapter_counts.contains_key(&page) {
-                            self.chapter().toc.clone().unwrap_or_default()
-                        } else { Vec::new() };
-                        if !toc.is_empty() {
-                            let worker = self.chapter_count_worker.get_or_insert_with(|| {
-                                chapter_counter::Worker::new(self.id, hub.clone())
-                            });
-                            worker.request(chapter_counter::Request {
-                                generation, page, layout, toc,
-                                extra_files: self.chapter_endpoint_lookahead_files,
-                            });
-                        }
-                    }
+                    self.start_pagination(hub, context);
                 }
                 true
             },
-            Event::PaginationFinished(reader, id, ref counts) => {
+            Event::PaginationFinished(reader, id, ref index) => {
                 if reader != self.id || self.pagination.as_ref().map(|pass| pass.id) != Some(id) {
                     return true;
                 }
                 let newly_counted = !self.book_turns.has_counts();
-                self.book_turns.set_counts(counts);
-                if newly_counted && self.has_progress_bar() && self.book_turns.turns().is_some() {
-                    if !self.progress_bar.book_turns {
+                let previous = self.current_chapter_turns();
+                self.book_turns.set_index(index);
+                let chapter_changed = previous != self.current_chapter_turns();
+                if chapter_changed {
+                    self.refresh_chapter_label(rq);
+                }
+                if (newly_counted || (chapter_changed && !self.progress_bar.book_turns))
+                    && self.has_progress_bar() && self.book_turns.turns().is_some() {
+                    if newly_counted && !self.progress_bar.book_turns {
                         self.book_turns.preview(hub.clone(), reader, id);
                     }
                     self.refresh_footer(rq);
@@ -4806,11 +4873,8 @@ impl View for Reader {
                     }
                     // Refresh only the chapter label/footer, without starting
                     // navigation, prefetch or another counting request.
-                    if let Some(index) = locate::<BottomBar>(self) {
-                        let (title, remain) = self.chapter_info();
-                        let bottom_bar = self.children[index].as_mut().downcast_mut::<BottomBar>().unwrap();
-                        bottom_bar.update_chapter_label(title, remain, rq);
-                    } else if self.has_progress_bar() && !self.book_turns.showing_book(self.progress_bar.book_turns) {
+                    self.refresh_chapter_label(rq);
+                    if self.has_progress_bar() && !self.book_turns.showing_book(self.progress_bar.book_turns) {
                         self.refresh_footer(rq);
                     }
                 }
@@ -5686,10 +5750,8 @@ impl View for Reader {
             },
             Event::Reseed => {
                 // The completion event may have arrived while a different view was active.
-                if self.info.file.kind == "epub" && self.book_turns.turns().is_none() {
-                    if let Some(counts) = self.doc.lock().unwrap().cached_page_counts() {
-                        self.book_turns.set_counts(&counts);
-                    }
+                if self.info.file.kind == "epub" && !self.book_turns.has_chapter_index() {
+                    self.load_page_index();
                 }
                 if self.chapter_count_page.is_none() {
                     self.prepare_chapter_count(hub, context);
@@ -5938,7 +6000,7 @@ impl View for Reader {
                 let turns = if book {
                     self.book_turns.turns()
                 } else {
-                    self.chapter_counts.get(&self.current_page).copied().flatten()
+                    self.current_chapter_turns()
                 };
                 pagination::turn_label(book, turns)
             } else {

@@ -12,11 +12,26 @@ the spine identity, page dimensions, DPI, font size and family, margins, line
 height, alignment, line-breaking settings, document CSS preferences and
 the parsed CSS tweaks after placeholder substitution. The key includes the
 size and modification time of `css/epub.css` and `css/epub-user.css`.
-The font family and search path are keyed. Changing installed font files
-or the Plato version no longer invalidates layouts automatically.
+The key includes the selected font family and search path. Choosing the
+built-in Libertinus Serif restores the same default font loader and implicit
+family key used on first open, in search and in the pagination worker.
+Changing installed font files or the Plato version does not invalidate
+layouts automatically.
 
-For releases that change layout, include a release note asking users to
-clear the library’s `.layout-cache`. Increment `CACHE_FORMAT` in
+For a release that changes layout, create an empty `INVALIDATE_LAYOUT_CACHE`
+at the repository root before running `./dist.sh` or
+`tools/kindle-build/package-reader.sh`. Both scripts include it beside the
+executable. Remove the source marker after packaging. For a Kobo bundle,
+regenerate `dist` first because `bundle.sh` reuses it when present.
+
+At launch, including after USB sharing, Plato checks the executable directory
+and the USB volume root (`/mnt/onboard` on Kobo or `/mnt/us` on Voyage).
+A marker clears `.layout-cache` in each configured library before a book
+can resume. Absent libraries are skipped. If cleanup fails, Plato logs the
+error and keeps the marker for a retry. After successful cleanup it removes
+the marker from both locations if present.
+
+Increment `CACHE_FORMAT` in
 `crates/core/src/document/epub/cache.rs` for incompatible on-disk changes.
 A corrupt or mismatched entry is treated as a miss. Cache writes use a
 temporary file and atomic rename.
@@ -35,9 +50,11 @@ for a discarded layout. If the remaining cache exceeds the smaller of
 512 MiB and 33% of free library space at scan time, the writer evicts whole
 books in order of last opening, oldest first.
 
-The writer scans after the background pass completes and on reader close
-or suspend if writes remain unpruned. Limits may be exceeded temporarily
-during a pass. New spine writes require 40 MiB of free space. Chapter
+The writer checks for pending maintenance when a background pass ends
+and on reader close or suspend. It scans the library only after writing
+display lists or indexes, or when a write hits the free-space reserve.
+Updating opening and selection times alone skips this scan. Limits may be
+exceeded temporarily during a pass. New spine writes require 40 MiB of free space. Chapter
 lookahead waits for queue capacity while foreground submissions remain
 nonblocking. Deleting, moving or renaming a book in Plato removes its old
 cache directory.
@@ -54,39 +71,70 @@ earlier book-opening work from the tap.
 
 ## Background EPUB pagination
 
-The reader setting `idle-pagination` defaults to true. Set it to false in
-`[reader]` to disable the full-book pass independently of
-`chapter-endpoint-lookahead-files`. The pass starts immediately after the
-first page submission for a layout. Navigation can cancel chapter lookahead
-but leaves the independent book worker running.
+The reader setting `idle-pagination` defaults to true. When a matching
+complete index exists, the reader skips the background pass entirely.
+A missing or corrupt display list is rebuilt when the reader visits that
+file. An absent, corrupt, outdated or count-only index still triggers a pass.
+
+After the first page submission for an unindexed layout, a single low-priority
+worker opens its own document and starts with the visible file. It joins any queued foreground write and uses the
+cached header when possible. It then works forward, wrapping around at the
+end of the spine. Each new display list is written and released before
+moving on. Foreground navigation never waits for a reservation. If the
+reader needs a file still being processed, it can lay it out independently.
+
+The worker keeps file-relative heading positions, counts and the set of
+unfinished files. A link to the beginning of a file can end a chapter before
+that file is paginated. An interior link requires its rendered heading screen.
+Once all files needed for the visible chapter are accounted for, the worker
+sends the count to the reader and continues the same pass. It checks the
+latest reading position between files. A jump changes the next unfinished
+file to visit without cancelling work. The reader rejects count events for
+an obsolete page or generation.
+
 Reflow, closing the book, suspend and USB sharing cancel the pass cooperatively.
-An ongoing parse or write can still finish. Failed passes retry after 10 seconds,
-doubling the delay up to two minutes. The worker checks disk on each attempt.
+An ongoing parse or write can still finish. Transient I/O errors allow up to
+three retries, after delays of 10, 20 and 40 seconds. A low-space failure
+allows one retry after 10 seconds to give pruning a chance to free space.
+Permanent errors such as malformed input, oversized cache entries or denied
+access stop the pass immediately. The log records retries and the reason for
+stopping. Navigation alone does not restart the failed pass. Reopening the
+book or changing the layout allows a new pass to reuse completed files.
 
-Each worker has its own document. For a given book, layout and spine, one
-background worker reserves the cache path through the final rename. The other
-waits for publication or cancellation, then checks the cache again. Foreground
-navigation never waits on a reservation. If it needs the same missing file
-immediately, it can lay it out independently. The writer skips duplicate saves.
-
-The book worker starts with the next spine file, wraps around and checks
-the current file last. It writes each new display list synchronously and
-releases it before the next file. The
-Voyage releases the lookahead document after each count. Neither launch
-mode gates pagination on free memory. The Voyage kernel lacks MemAvailable,
-and low MemFree alone caused unnecessary deferrals.
+Setting `idle-pagination = false` selects the separate bounded chapter worker
+instead. Only this mode applies `chapter-endpoint-lookahead-files` or cancels
+lookahead on navigation. The Voyage releases the lookahead document after
+each count. Neither mode gates pagination on free memory.
 
 A complete pass publishes a layout-specific `.counts` file by atomic rename.
-It contains the layout key ID, a 32-bit page count per spine and a checksum.
-If this file is missing or damaged the pass reads counts from the headers of
-existing display lists. A valid index can outlive individual display lists,
-which are checked and rebuilt separately. The reader sums counts from the end
-of the spine once, then subtracts the current screen and earlier screens in
-its file to display remaining turns. Synthetic locations still drive navigation.
+It contains the layout key ID, a 32-bit page count per spine, a fingerprint
+of the effective TOC targets, sorted unique chapter start screens and a
+checksum. Counts from older indexes or a changed TOC remain immediately
+usable. The next pass fills in chapter starts. File-level links start on the
+first screen. For fragments and other interior positions, the worker uses
+the corresponding display list to locate the heading. If the index is
+missing or damaged, the worker can recover counts from just the headers
+of cached files that have no interior targets.
+
+The reader sums counts from the end of the spine once. A binary search
+finds the next heading after the visible screen. Neither that heading's
+screen nor the current screen contributes to remaining chapter turns. The
+last chapter runs to the end of the book. If a TOC fragment in a spine file
+cannot be resolved, the worker keeps the book counts and omits the
+persisted chapter starts. Local counts can still be shown when known. Synthetic locations still drive
+navigation.
+
+Full-text EPUB search opens an independent document with the pagination
+worker's layout settings and cache root. It reads cached display lists and
+lays out misses locally without queuing writes. The scan releases the
+previous file's display list and anchors when it moves to another file.
+The search thread runs at reduced priority on Linux and skips the per-page
+delay used by the shared-document fallback.
+
 The default is `book-turns = false` under `[reader.progress-bar]`, with a
 per-book override in reading state only when the value differs. The mini
 progress bar accepts scope changes even before counts are available. It shows
 `-- ➤` or `--- ◆` until it has a count for the selected scope.
 When a new count arrives in chapter mode the mini bar displays book turns
-for three seconds. The preview is scoped to that reader and pass. It leaves
+for eight seconds. The preview is scoped to that reader and pass. It leaves
 the persisted scope unchanged and skips counts already available on open.

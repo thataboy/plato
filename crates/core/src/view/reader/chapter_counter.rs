@@ -1,5 +1,5 @@
-//! Chapter counts and whole-book pagination have independent lifetimes.
-//! Each uses an independent document, never the reader's mutex.
+//! Shared EPUB layout settings and bounded chapter lookahead for readers
+//! with whole-book pagination disabled.
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -32,8 +32,11 @@ pub(super) struct Layout {
 
 impl Layout {
     pub(super) fn open(&self) -> Option<EpubDocument> {
-        let mut doc = EpubDocument::new(&self.path)
-            .map_err(|error| eprintln!("{}: {error:#}", self.path.display())).ok()?;
+        self.try_open().map_err(|error| eprintln!("{}: {error:#}", self.path.display())).ok()
+    }
+
+    pub(super) fn try_open(&self) -> anyhow::Result<EpubDocument> {
+        let mut doc = EpubDocument::new(&self.path)?;
         doc.set_layout_cache_root(&self.cache_root);
         doc.layout(self.dims.0, self.dims.1, self.font_size, self.dpi);
         // Match Reader::new, including its default-margin behavior.
@@ -49,7 +52,7 @@ impl Layout {
         doc.set_stretch_tolerance(self.stretch_tolerance);
         doc.set_ignore_document_css(self.ignore_document_css);
         doc.set_extra_css(&self.extra_css);
-        Some(doc)
+        Ok(doc)
     }
 }
 

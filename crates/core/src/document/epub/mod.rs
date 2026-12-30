@@ -25,6 +25,7 @@ use super::html::xml::XmlParser;
 use crate::document::BYTES_PER_PAGE;
 pub(crate) mod cache;
 mod idle;
+pub use self::idle::PageIndex;
 use self::cache::{DiskCache, LayoutKey, PendingWrite};
 
 const VIEWER_STYLESHEET: &str = "css/epub.css";
@@ -42,6 +43,7 @@ impl ResourceFetcher for ZipArchive<File> {
 }
 
 pub struct EpubDocument {
+    search_mode: bool,
     cancel_token: Option<Arc<AtomicBool>>,
     book_path: PathBuf,
     archive: ZipArchive<File>,
@@ -139,6 +141,7 @@ impl EpubDocument {
         }
 
         Ok(EpubDocument {
+            search_mode: false,
             cancel_token: None,
             book_path,
             archive,
@@ -218,9 +221,20 @@ impl EpubDocument {
         true
     }
 
+    pub(crate) fn prepare_for_search(&mut self) {
+        self.search_mode = true;
+    }
+
     fn ensure_pages(&mut self, index: usize, start_offset: usize) {
         if self.layout_cancelled() { return; }
         if self.cache.contains_key(&index) { return; }
+        // A search visits spines sequentially. Keep just the current one,
+        // and leave cache publication on misses to the pagination workers.
+        if self.search_mode {
+            self.cache.clear();
+            self.chapter_anchors.clear();
+            self.content_start_anchors.clear();
+        }
         // Background requests join an in-flight layout before checking disk.
         let reservation = if self.cancel_token.is_some() {
             self.disk_key().and_then(|key| {
@@ -247,7 +261,7 @@ impl EpubDocument {
         #[cfg(feature = "prefetch-profiling")]
         tracing::info!(target: "plato_prefetch", stage = "layout-cache-built", index,
             pages = pages.len(), layout_ms = started.elapsed().as_secs_f64() * 1000.0);
-        if let Some(key) = self.disk_key() {
+        if let Some(key) = self.disk_key().filter(|_| !self.search_mode) {
             if let (Some(disk), Some(anchors), Some(starts)) =
                 (&self.disk_cache, self.chapter_anchors.get(&index), self.content_start_anchors.get(&index)) {
                 let spine = &self.spine[index];
@@ -959,6 +973,24 @@ impl Document for EpubDocument {
         self.spine.iter().map(|c| c.size).sum()
     }
 
+    fn toc_offset(&mut self, location: &Location) -> Option<usize> {
+        match location {
+            Location::Uri(uri) => {
+                let (name, fragment) = uri.split_once('#').unwrap_or((uri, ""));
+                if fragment.is_empty() {
+                    // Always use the start of the file, even if the first
+                    // rendered page is available and starts further in.
+                    self.vertebra_coordinates_from_name(name).map(|(_, start)| start)
+                } else {
+                    // Fragment lookups use source anchors, without page layout.
+                    self.resolve_link(uri)
+                }
+            }
+            Location::Exact(offset) => Some(*offset),
+            _ => None,
+        }
+    }
+
     fn toc(&mut self) -> Option<Vec<TocEntry>> {
         #[cfg(feature = "page-profiling")]
         let _profile = crate::tap_profile::stage("EPUB TOC parse and resolution");
@@ -1063,9 +1095,9 @@ impl Document for EpubDocument {
         Some((index, cached_page_index(self.cache.get(&index)?, offset)?))
     }
 
-    fn cached_page_counts(&mut self) -> Option<Vec<usize>> {
+    fn cached_page_index(&mut self, toc: &[TocEntry]) -> Option<PageIndex> {
         let key = self.disk_key()?;
-        self.disk_cache.as_ref()?.read_counts(&key, self.spine.len())
+        self.disk_cache.as_ref()?.read_counts(&key, self.spine.len(), toc)
     }
 
     fn chapter_turns(&mut self, offset: usize, toc: &[TocEntry], max_extra_files: usize) -> Option<usize> {
@@ -1351,8 +1383,15 @@ impl Document for EpubDocument {
     }
 
     fn set_font_family(&mut self, family_name: &str, search_path: &str) {
-        self.engine.set_font_family(family_name, search_path);
-        self.font_family = Some((family_name.to_string(), search_path.to_string()));
+        if family_name == crate::settings::DEFAULT_FONT_FAMILY {
+            // Opening the same layout in the reader, worker or search leaves
+            // the built-in serif implicit. Use the identical fonts and key.
+            self.engine.reset_font_family();
+            self.font_family = None;
+        } else {
+            self.engine.set_font_family(family_name, search_path);
+            self.font_family = Some((family_name.to_string(), search_path.to_string()));
+        }
         self.clear_page_cache();
     }
 
@@ -1759,6 +1798,26 @@ mod chapter_turn_tests {
         fs::remove_file(path).unwrap();
         doc.engine.load_test_fonts();
         doc
+    }
+
+    #[test]
+    fn toc_offsets_are_stable_and_only_parse_referenced_anchors() {
+        let markup = r#"<html><body><p>Intro</p><h2 id="part">Title</h2></body></html>"#;
+        let mut doc = source_document(markup);
+        let loc = |s: &str| Location::Uri(s.into());
+        assert_eq!(doc.toc_offset(&loc("0.xhtml")), Some(0));
+        assert_eq!(doc.toc_offset(&loc("1.xhtml#")), Some(100));
+        assert_eq!(doc.toc_offset(&loc("2.xhtml")), Some(200));
+        assert!(doc.chapter_anchors.is_empty());
+        assert_eq!(doc.toc_offset(&loc("1.xhtml#part")), Some(100 + markup.find("<h2").unwrap()));
+        assert_eq!(doc.toc_offset(&loc("1.xhtml#unknown")), None);
+        assert_eq!(doc.toc_offset(&loc("absent.xhtml")), None);
+        assert_eq!(doc.chapter_anchors.len(), 1);
+        assert_eq!(doc.cache.len(), 1);
+        assert!(doc.pending_writes.is_empty());
+        doc.clear_page_cache();
+        assert_eq!(doc.toc_offset(&loc("0.xhtml")), Some(0));
+        assert!(doc.cache.is_empty());
     }
 
     #[test]

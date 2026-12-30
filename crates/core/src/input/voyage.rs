@@ -33,11 +33,6 @@ fn open_device(wanted: &[u8]) -> Result<File, Error> {
                 return Err(io::Error::last_os_error())
                     .with_context(|| format!("grabbing {}", entry.path().display()));
             }
-            println!(
-                "Grabbed {} at {}",
-                String::from_utf8_lossy(wanted),
-                entry.path().display()
-            );
             return Ok(file);
         }
     }
@@ -290,14 +285,8 @@ pub fn classify_power_connection() -> DeviceEvent {
         let current = charger_value("chgtyp");
         if current == last {
             match current {
-                Some(code @ (1 | 2 | 9)) => {
-                    eprintln!("Voyage USB host detected (charger type {code}).");
-                    return DeviceEvent::Plug(PowerSource::Host);
-                }
-                Some(code @ (3..=7 | 12)) => {
-                    eprintln!("Voyage wall charger detected (charger type {code}).");
-                    return DeviceEvent::Plug(PowerSource::Wall);
-                }
+                Some(1 | 2 | 9) => return DeviceEvent::Plug(PowerSource::Host),
+                Some(3..=7 | 12) => return DeviceEvent::Plug(PowerSource::Wall),
                 _ => {}
             }
         }
@@ -364,7 +353,6 @@ impl StockEvents {
                         return;
                     }
                 }
-                eprintln!("Voyage event subscription ended: {service}");
                 tx.send(DeviceEvent::VoyageMonitorLost).ok();
             })?;
         }

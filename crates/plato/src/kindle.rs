@@ -145,7 +145,6 @@ impl plato_core::frontlight::Frontlight for KindleFrontlight {
                 self.hardware = fs::read_to_string(self.profile.brightness)
                     .ok()
                     .and_then(|value| value.trim().parse().ok());
-                eprintln!("Voyage frontlight step: {step}/25");
             }
             Err(error) => eprintln!("Voyage frontlight update failed: {error:#}"),
         }
@@ -267,7 +266,6 @@ pub fn wifi_worker(
                     reported_error = false;
                     delay = Duration::from_secs(if enabled { 3 } else { 15 });
                     if last != Some((enabled, online)) {
-                        eprintln!("Voyage Wi-Fi: enabled={enabled}, connected={online}.");
                         if events
                             .send(Event::Device(DeviceEvent::VoyageWifi { enabled, online }))
                             .is_err()

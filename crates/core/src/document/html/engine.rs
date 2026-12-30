@@ -157,6 +157,11 @@ impl Engine {
         self.text_align = text_align;
     }
 
+    pub(crate) fn reset_font_family(&mut self) {
+        // Reuse the lazy initial loader, including any packaged book-serif override.
+        self.fonts = None;
+    }
+
     pub fn set_font_family(&mut self, family_name: &str, search_path: &str) {
         if let Ok(serif_family) = FontFamily::from_name(family_name, search_path) {
             self.load_fonts();

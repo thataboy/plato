@@ -43,10 +43,11 @@ Use the same value when packaging and look for the ZIP in that directory.
 
 ## Install or update on the Voyage
 
-1. Quit Plato and mount the Kindle over USB. For a first install, extract the
+1. For a first install, mount the Kindle over USB and extract the
    reader ZIP at the root of the Kindle drive. It creates
    `extensions/plato-voyage/`.
-2. To upgrade, back up the existing `extensions/plato-voyage/` folder.
+2. For a full upgrade including launcher scripts, quit Plato and mount
+   the Kindle over USB. Back up the existing `extensions/plato-voyage/` folder.
    Extract the ZIP on your computer. Copy `bin/plato`, `bin/start.sh`,
    `bin/standalone.sh`, `bin/framework.lua`, `config.xml` and `menu.json`
    from the new extension to the same paths on the Kindle. Keep your
@@ -118,13 +119,27 @@ and PagePress orientation follow the display. The Kindle framebuffer
 stays in its stock mode during the session so the launcher can restore
 the stock screen on exit.
 
+## Update Plato without leaving the reader
+
+Use either the cable prompt or **Menu → USB Connect**. Once the drive
+mounts, you can edit `extensions/plato-voyage/Settings.toml`, add fonts
+or replace `extensions/plato-voyage/bin/plato` with a compatible Voyage
+build. Keep a backup of the working binary. Finish copying before you
+eject the drive.
+
+Every successful eject starts a fresh reader process from the drive.
+It reads the current settings and fonts even if the binary is unchanged.
+In framework-free mode the Kindle interface stays stopped throughout
+normal transfers. The launcher scripts and Lua helper stay in memory,
+so changes to those files take effect on the next launch from KUAL.
+
 ## Library and font settings
 
-Quit Plato and edit
-`extensions/plato-voyage/Settings.toml` on the Kindle drive. Set `name` in
+In `Settings.toml`, set `name` in
 the appropriate `[[libraries]]` entry to change the display name. Set
 `font-path` under `[reader]` to point at your custom fonts. Relative paths
 such as `books` and `bookfonts` are relative to `extensions/plato-voyage/`.
+A book's saved font selection takes precedence over the reader default.
 
 ## Kindle device profiles
 

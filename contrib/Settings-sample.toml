@@ -115,12 +115,12 @@ max-levels = 3
 max-trash-size = 33_554_432
 
 [reader]
-# Maximum additional uncached EPUB continuation/boundary files to paginate for chapter turns.
-# 0 uses existing pagination only. If the entire gap exceeds this budget, the
-# chapter counter skips lookahead. Whole-book pagination is independent.
-chapter-endpoint-lookahead-files = 3
-# Paginate the EPUB in the background as soon as the first page is displayed.
+# After displaying the first page, paginate the current chapter first,
+# then the rest of the EPUB. Navigation changes which files take priority.
 idle-pagination = true
+# Only when idle-pagination is false, limit extra files for chapter turns.
+# 0 uses existing layouts only. Skip lookahead if the gap exceeds the limit.
+chapter-endpoint-lookahead-files = 3
 # How to react when a book is finished.
 # Possible values: "notify", "close".
 finished = "close"

@@ -233,6 +233,25 @@ mod tests {
     }
 
     #[test]
+    fn opening_history_alone_does_not_trigger_a_library_scan() {
+        let home = std::env::temp_dir().join(format!("plato-clean-open-{}", std::process::id()));
+        let disk = book(&home, "a.epub");
+        let root = disk.directory.parent().unwrap();
+        for id in 1..=6 {
+            disk.mark_used(id, id, true).unwrap();
+            layout(&disk, id, true);
+        }
+        let oldest = disk.directory.join("0000000000000001.counts");
+        super::super::finish(root);
+        assert!(oldest.exists());
+        DIRTY.lock().unwrap().insert(root.to_owned());
+        super::super::finish(root);
+        assert!(!oldest.exists());
+        assert!(!DIRTY.lock().unwrap().contains(root));
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn last_five_selections_include_partial_layouts_and_reuse() {
         let home = std::env::temp_dir().join(format!("plato-layout-lru-{}", std::process::id()));
         let disk = book(&home, "a.epub");

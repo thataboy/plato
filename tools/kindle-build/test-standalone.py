@@ -17,11 +17,15 @@ def executable(path, body):
     path.chmod(0o700)
 
 
-def exercise(case, mode="direct-usb", recovery=None):
+def exercise(case, mode="direct-usb", recovery=None, update=False):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         folder = root / "bin"
         shutil.copytree(source / "bin", folder)
+        if update:
+            (root / "Settings.toml").write_text("resume-reading = false\n")
+            (root / "fonts").mkdir()
+            (root / "fonts/test.ttf").write_text("original font")
         lock = root / "lock"
         script = folder / "start.sh"
         text = script.read_text().replace("/var/tmp/plato-voyage-reader.lock", str(lock))
@@ -90,7 +94,16 @@ fi
 if [ "$2" = check ]; then [ "$CASE" != missing ]; exit; fi
 [ "$CASE" != helper_failure ] || exit 1
 touch "$2"
-if [ "$CASE" = lost_helper ]; then exec /bin/sleep 0.12; fi
+if [ "$CASE" = lost_helper ]; then
+    # Fail during reading even when startup is slow on a busy host.
+    tries=0
+    while ! grep -q '^launched ' "$ROOT/events"; do
+        tries=$((tries + 1))
+        [ "$tries" -lt 100 ] || exit 1
+        sleep 0.03
+    done
+    exit 1
+fi
 exec /bin/sleep 6
 ''')
         executable(folder / "plato", '''
@@ -157,6 +170,23 @@ esac
                     mounts.write_text("public /mnt/us fuse\n")
                     lun.write_text("/dev/mmcblk0p4\n")
                     time.sleep(.45)
+                    if update:
+                        # Only the new executable can produce the updated event.
+                        # Read relative paths to exercise the launcher's cwd too.
+                        (root / "Settings.toml").write_text("resume-reading = true\n")
+                        (root / "fonts/test.ttf").write_text("replacement font")
+                        executable(folder / "plato.new", '''
+case "${1:-}" in
+    --check-device|--save-stock-screen|--restore-stock-screen) exit 0 ;;
+esac
+[ "$PLATO_USB_RESULT" = done ]
+[ "$(cat Settings.toml)" = "resume-reading = true" ]
+[ "$(cat fonts/test.ttf)" = "replacement font" ]
+echo "launched $PLATO_VOYAGE_POWER" >> "$ROOT/events"
+echo updated >> "$ROOT/events"
+echo resumed >> "$ROOT/events"
+''')
+                        (folder / "plato.new").replace(folder / "plato")
                     if direct:
                         assert led.read_text().strip() == "0"
                         assert "usbUnconfigured" not in (root / "events").read_text()
@@ -230,6 +260,7 @@ esac
             assert (process.returncode == 0) == (case in ("ok", "retry", "long", "connect", "reenter", "no_export")), (events, log)
             assert "VOYAGE_USB" not in log and "VOYAGE_RAM" not in log
             assert events.count("resumed") == int(resume), events
+            assert events.count("updated") == int(update), events
             if mode == "stock":
                 assert "lab126_gui" not in events
                 assert events.count("launched stock") == 1 + int(resume)
@@ -239,7 +270,7 @@ esac
             else:
                 assert "start lab126_gui" in events, (events, log)
                 assert "preventScreenSaver 0" in events and "fsrkeypadEnable 0" in events
-                assert ("launched" in events) == (case != "helper_failure")
+                assert ("launched" in events) == (case != "helper_failure"), (events, log)
                 if direct:
                     assert events.count("launched plato-sleep") == 2
                     assert events.count("stop lab126_gui") == events.count("start lab126_gui") == 1
@@ -259,7 +290,7 @@ esac
             size = pulse.stat().st_size
             time.sleep(.25)
             assert pulse.stat().st_size > size, "USB service still suspended"
-            print(mode, case, recovery or "", "passed")
+            print(mode, case, recovery or ("update" if update else ""), "passed")
         finally:
             volume.kill()
             volume.wait()
@@ -274,3 +305,7 @@ for reason in ("ejected", "unplugged"):
 
 for scenario in ("ok", "crash", "connect", "reenter", "no_export", "failed_usb"):
     exercise(scenario, "stock")
+
+for launch in ("direct-usb", "stock"):
+    for connection in ("connect", "reenter"):
+        exercise(connection, launch, update=True)

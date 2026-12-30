@@ -13,6 +13,9 @@ cp -R "$here/reader/." "$extension/"
 cp -R "$repo/fonts" "$repo/css" "$repo/icons" "$repo/keyboard-layouts" "$repo/artworks" "$extension/"
 cp "$resources/blue_noise-128.png" "$extension/resources/"
 cp "$build/cargo/armv7-unknown-linux-musleabihf/release-lto/plato" "$extension/bin/"
+if [ -f "$repo/INVALIDATE_LAYOUT_CACHE" ]; then
+    cp "$repo/INVALIDATE_LAYOUT_CACHE" "$extension/bin/"
+fi
 python3 "$here/make-fixtures.py" "$extension/books" --reader
 archive="$build/plato-voyage-0.5.8.zip"
 rm -f "$archive"

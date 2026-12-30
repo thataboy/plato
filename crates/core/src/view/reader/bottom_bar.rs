@@ -42,9 +42,10 @@ impl BottomBar {
             children.push(Box::new(prev_icon) as Box<dyn View>);
         }
 
-        let page_width = 2 * (rect.width() as i32 - 2 * side) / 5;
-        let chapter_width = (rect.width() as i32 - 2 * side) - page_width;
-
+        let available = rect.width() as i32 - 2 * side;
+        // Allow room for the location symbol and fractional current position.
+        let page_width = if synthetic { available / 2 } else { 2 * available / 5 };
+        let chapter_width = available - page_width;
 
         let chapter_rect = rect![pt!(rect.min.x + side, rect.min.y),
                                  pt!(rect.min.x + side + chapter_width, rect.max.y)];

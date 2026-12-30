@@ -125,6 +125,15 @@ fn build_context(fb: Box<dyn Framebuffer>) -> Result<Context, Error> {
         settings.selected_library = 0;
     }
 
+    // Run before any book can resume or a layout worker can start, including
+    // on the fresh launch after USB sharing.
+    let storage_root = if VOYAGE { "/mnt/us" } else { plato_core::settings::INTERNAL_CARD_ROOT };
+    let executable = env::current_exe().ok().or_else(|| env::args_os().next().map(Into::into));
+    if let Err(error) = crate::cache_invalidation::check(executable.as_deref(), Path::new(storage_root),
+                                                        &settings.libraries) {
+        eprintln!("Can't invalidate layout cache: {error:#}");
+    }
+
     let library_settings = &settings.libraries[settings.selected_library];
     let library = Library::new(&library_settings.path, library_settings.mode)?;
 
@@ -308,6 +317,7 @@ fn ask_voyage_usb(view: &mut dyn View, rq: &mut RenderQueue, context: &mut Conte
 #[derive(PartialEq)]
 enum ExitStatus {
     Quit,
+    #[cfg(all(target_arch = "arm", target_env = "musl"))]
     VoyageUsb { reenter: bool },
     Restart,
     Share,
@@ -1391,6 +1401,7 @@ pub fn run() -> Result<(), Error> {
     save_toml(&context.settings, path).context("can't save settings")?;
 
     match exit_status {
+        #[cfg(all(target_arch = "arm", target_env = "musl"))]
         ExitStatus::VoyageUsb { reenter } => {
             let path = env::var_os("PLATO_VOYAGE_USB_REQUEST")
                 .context("Voyage launcher cannot request USB storage")?;

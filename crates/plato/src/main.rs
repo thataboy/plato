@@ -1,4 +1,5 @@
 mod app;
+mod cache_invalidation;
 #[cfg(any(feature = "layout-profiling", feature = "prefetch-profiling"))]
 mod layout_profile;
 #[cfg(all(target_arch = "arm", target_env = "musl"))]

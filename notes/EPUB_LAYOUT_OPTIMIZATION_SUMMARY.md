@@ -25,7 +25,9 @@ The initial plan prioritized removing unrelated chapter-count work from first-pa
 
 ### Chapter-count follow-up
 
-The setting was renamed to `chapter-endpoint-lookahead-files`, with the old `chapter-page-count-extra-files` key accepted for existing configurations. The default is **3**; `0` disables extra-file pagination. It limits the number of uncached continuation or chapter-boundary files that may be laid out for an exact count, not merely scanned for a TOC endpoint. While the count is pending, the footer may remain blank. A new page or chapter request cancels obsolete worker work; layout checks for cancellation within files, discards incomplete pages, and runs at lower priority on Linux during operations that cannot be interrupted immediately. After testing rapid chapter jumps in *Hyperion* with an empty layout cache, the user reported good responsiveness and no blocking.
+The default whole-book worker now prioritizes the visible chapter and reuses its results for the rest of the book. See [Background EPUB pagination](LAYOUT_CACHE.md#background-epub-pagination).
+
+The following bounded lookahead behavior applies when `idle-pagination = false`. The setting was renamed to `chapter-endpoint-lookahead-files`, with the old `chapter-page-count-extra-files` key accepted for existing configurations. The default is **3**; `0` disables extra-file pagination. It limits the number of uncached continuation or chapter-boundary files that may be laid out for an exact count, not merely scanned for a TOC endpoint. While the count is pending, the footer may remain blank. A new page or chapter request cancels obsolete worker work; layout checks for cancellation within files, discards incomplete pages, and runs at lower priority on Linux during operations that cannot be interrupted immediately. After testing rapid chapter jumps in *Hyperion* with an empty layout cache, the user reported good responsiveness and no blocking.
 
 ### Persistent-cache follow-up
 
@@ -44,6 +46,28 @@ These measurements cover different intervals. Layout time, raster time, framebuf
 | Point 8, glyph bitmap cache | On matched Kobo pages, *Less* raster medians were **114 ms cached versus 166 ms uncached**; *Crown-Shy* was **106 ms versus 161 ms**. | About 52–54 ms and 31–34% less raster time per page. Frame-submission intervals changed little, and the user did not perceive a clear difference. |
 
 The initial Mac CPU sample put roughly two-thirds of samples inside `Font::plan` and its callees, motivating point 3. That was a host sample, not a Kobo timing breakdown. Profiling builds and reproduction notes are in [EPUB_LAYOUT_PROFILING.md](EPUB_LAYOUT_PROFILING.md), [PREFETCH_PROFILING.md](PREFETCH_PROFILING.md), and [RASTER_PROFILING.md](RASTER_PROFILING.md).
+
+### Cold opening and the chapter counter
+
+A cold-open comparison used the same Voyage copy of *Long Island Compromise*
+with an empty scratch cache for each run. The host harness opened the book,
+handled the initial update and rendered to a pixmap before dispatching any
+queued pagination or prefetch event. The test covered the current reader
+with whole-book pagination on and off, and the reader at `a2c9b8a` before
+whole-book pagination. All three produced the same available counts.
+
+| Source offset | XHTML bytes | First-frame chapter count | Current host open time |
+| --- | ---: | --- | ---: |
+| 125000 | 49,042 | Unknown, continues in next file | 0.27–0.28 s |
+| 205000 | 463,303 | 334 | 2.96 s |
+| 628114 | 343,665 | 280 | 2.15–2.39 s |
+
+These times measure `Reader::new` in a Mac debug build. They exclude raster
+and physical screen refresh. The last two positions have the next heading
+at the beginning of the following file, so laying out the current file
+already determines the count. To investigate opening regressions, hold the
+source offset and typography constant across versions and measure through
+first panel submission separately from the background pass.
 
 ## Why point 2 was deferred
 

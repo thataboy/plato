@@ -1,7 +1,7 @@
 use crate::color::{Color, BLACK, GRAY10, WHITE};
 use crate::context::Context;
 use crate::device::CURRENT_DEVICE;
-use crate::document::{Location, TocEntry};
+use crate::document::{Document, Location, TocEntry};
 use crate::font::{font_from_style, Fonts, NORMAL_STYLE};
 use crate::framebuffer::{Framebuffer, UpdateMode};
 use crate::geom::{CycleDir, Dir, Point, Rectangle};
@@ -9,13 +9,22 @@ use crate::gesture::GestureEvent;
 use crate::input::{ButtonCode, ButtonStatus, DeviceEvent, FingerStatus};
 use crate::unit::scale_by_dpi;
 use crate::view::icon::ICONS_PIXMAPS;
+use crate::view::page_label::location_label;
 use crate::view::{Bus, Event, Hub, Id, RenderData, RenderQueue, View, ViewId, ID_FEEDER};
 use fxhash::FxHashSet;
 use std::cell::Cell;
+use std::sync::{Mutex, Weak};
+
+pub(super) enum Numbers {
+    None,
+    Pages,
+    Locations(Weak<Mutex<Box<dyn Document>>>),
+}
 
 struct Row {
     title: String,
     location: Location,
+    label: Option<String>,
     index: usize,
     depth: usize,
     parent: Option<usize>,
@@ -39,6 +48,7 @@ fn flatten(entries: &[TocEntry], depth: usize, parent: Option<usize>, rows: &mut
         rows.push(Row {
             title: entry.title.clone(),
             location: entry.location.clone(),
+            label: None,
             index: entry.index,
             depth,
             parent,
@@ -57,7 +67,7 @@ pub struct TocView {
     expanded: FxHashSet<usize>,
     page: usize,
     current_index: usize,
-    show_page_numbers: bool,
+    numbers: Numbers,
     pressed: Option<Pressed>,
     held_buttons: FxHashSet<ButtonCode>,
     footer_controls: Cell<Option<(Rectangle, Rectangle)>>,
@@ -68,7 +78,7 @@ impl TocView {
         rect: Rectangle,
         entries: &[TocEntry],
         current_index: usize,
-        show_page_numbers: bool,
+        numbers: Numbers,
     ) -> Self {
         let mut rows = Vec::new();
         flatten(entries, 0, None, &mut rows);
@@ -81,7 +91,7 @@ impl TocView {
             expanded: FxHashSet::default(),
             page: 0,
             current_index,
-            show_page_numbers,
+            numbers,
             pressed: None,
             held_buttons: FxHashSet::default(),
             footer_controls: Cell::new(None),
@@ -94,6 +104,7 @@ impl TocView {
         }
         toc.rebuild();
         toc.focus_current();
+        toc.prepare_labels();
         toc
     }
 
@@ -112,13 +123,32 @@ impl TocView {
     fn row_indent(&self, row: &Row) -> i32 {
         scale_by_dpi(28.0, CURRENT_DEVICE.dpi) as i32 * row.depth.min(6) as i32
     }
-    fn page_number(&self, row: &Row) -> Option<usize> {
-        if self.show_page_numbers {
-            if let Location::Exact(index) = row.location {
-                return index.checked_add(1);
+    // Resolve only the current screen. In an EPUB, an uncached fragment
+    // can require reading one XHTML file. Keep the original link for taps.
+    fn prepare_labels(&mut self) {
+        let doc = match &self.numbers {
+            Numbers::None => return,
+            Numbers::Pages => None,
+            Numbers::Locations(weak) => {
+                let Some(doc) = weak.upgrade() else { return };
+                Some(doc)
             }
+        };
+        let mut doc = doc.as_ref().map(|d| d.lock().unwrap());
+        let size = self.page_size();
+        for &index in self.visible.iter().skip(self.page * size).take(size) {
+            let row = &mut self.rows[index];
+            if row.label.is_some() {
+                continue;
+            }
+            row.label = if let Some(doc) = &mut doc {
+                doc.toc_offset(&row.location).map(location_label)
+            } else if let Location::Exact(page) = row.location {
+                page.checked_add(1).map(|n| n.to_string())
+            } else {
+                None
+            };
         }
-        None
     }
     fn footer_control_rects(
         &self,
@@ -178,7 +208,8 @@ impl TocView {
         }
         self.page = self.page.min(self.pages_count() - 1);
     }
-    fn refresh(&self, rq: &mut RenderQueue) {
+    fn refresh(&mut self, rq: &mut RenderQueue) {
+        self.prepare_labels();
         rq.add(RenderData::new(self.id, self.rect, UpdateMode::Gui));
     }
     fn footer_action(&mut self, target: Pressed, held: bool) {
@@ -563,10 +594,7 @@ impl View for TocView {
                 + indent
                 + self.toggle_width()
                 + scale_by_dpi(18.0, CURRENT_DEVICE.dpi) as i32;
-            let page_label = self.page_number(row).map(|page| page.to_string());
-            let page_plan = page_label
-                .as_ref()
-                .map(|label| font.plan(label, None, None));
+            let page_plan = row.label.as_ref().map(|label| font.plan(label, None, None));
             let page_space = page_plan.as_ref().map_or(0, |plan| {
                 plan.width + scale_by_dpi(24.0, CURRENT_DEVICE.dpi) as i32
             });
@@ -713,7 +741,7 @@ impl View for TocView {
 mod tests {
     use super::*;
     #[test]
-    fn page_numbers_are_one_based_only_for_fixed_page_documents() {
+    fn page_and_location_labels_use_distinct_units_on_nested_rows() {
         let toc = vec![TocEntry {
             title: "Start".into(),
             location: Location::Exact(0),
@@ -725,11 +753,27 @@ mod tests {
                 children: vec![],
             }],
         }];
-        let fixed = TocView::new(rect![0, 0, 600, 800], &toc, 0, true);
-        assert_eq!(fixed.page_number(&fixed.rows[0]), Some(1));
-        assert_eq!(fixed.page_number(&fixed.rows[1]), Some(13));
-        let reflowable = TocView::new(rect![0, 0, 600, 800], &toc, 0, false);
-        assert_eq!(reflowable.page_number(&reflowable.rows[0]), None);
+        let fixed = TocView::new(rect![0, 0, 600, 800], &toc, 1, Numbers::Pages);
+        assert_eq!(fixed.rows[0].label.as_deref(), Some("1"));
+        assert_eq!(fixed.rows[1].label.as_deref(), Some("13"));
+        let mut toc = toc;
+        toc[0].children[0].location = Location::Exact(3072);
+        let doc: std::sync::Arc<Mutex<Box<dyn Document>>> =
+            std::sync::Arc::new(Mutex::new(Box::new(
+                crate::document::html::HtmlDocument::new_from_memory("<html/>"),
+            )));
+        let mut view = TocView::new(
+            rect![0, 0, 600, 800],
+            &toc,
+            0,
+            Numbers::Locations(std::sync::Arc::downgrade(&doc)),
+        );
+        assert_eq!(view.rows[0].label.as_deref(), Some("0.0"));
+        assert!(view.rows[1].label.is_none());
+        view.footer_action(Pressed::ExpandAll, false);
+        view.refresh(&mut RenderQueue::new());
+        assert_eq!(view.rows[1].label.as_deref(), Some("1.5"));
+        assert!(matches!(view.rows[1].location, Location::Exact(3072)));
     }
 
     #[test]
@@ -758,7 +802,7 @@ mod tests {
                 children: vec![],
             },
         ];
-        let mut view = TocView::new(rect![0, 0, 600, 800], &toc, 1, false);
+        let mut view = TocView::new(rect![0, 0, 600, 800], &toc, 1, Numbers::None);
         assert_eq!(view.visible, vec![0, 3]);
         assert_eq!(view.highlighted_row(), Some(0));
         view.expanded.insert(0);
@@ -783,7 +827,7 @@ mod tests {
                 children: vec![],
             })
             .collect::<Vec<_>>();
-        let mut view = TocView::new(rect![0, 0, 600, 800], &toc, 0, false);
+        let mut view = TocView::new(rect![0, 0, 600, 800], &toc, 0, Numbers::None);
         assert!(view.pages_count() > 2);
         assert_eq!(
             TocView::button_target(ButtonCode::Backward),
@@ -815,7 +859,7 @@ mod tests {
             index: 1,
             children: vec![],
         }];
-        let view = TocView::new(rect![0, 0, 1200, 800], &toc, 1, false);
+        let view = TocView::new(rect![0, 0, 1200, 800], &toc, 1, Numbers::None);
         let (collapse, expand, page) = view.footer_control_rects(110, 100, 170);
         assert_eq!(
             expand.min.x - collapse.max.x,
@@ -859,7 +903,7 @@ mod tests {
                 children: vec![],
             }],
         });
-        let mut view = TocView::new(rect![0, 0, 600, 800], &toc, 32, false);
+        let mut view = TocView::new(rect![0, 0, 600, 800], &toc, 32, Numbers::None);
         let current = view.highlighted_row().unwrap();
         assert_eq!(view.rows[current].title, "Detail");
         assert_eq!(

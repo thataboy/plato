@@ -152,26 +152,36 @@ fn chapter_mode_previews_new_book_count_then_restores_chapter() {
     for cold in [true, false] {
         let (hub, events) = mpsc::channel();
         let mut reader = Reader::new(ctx.fb.rect(), book(&ctx), &hub, &mut ctx).unwrap();
-        loop {
-            let event = events.recv_timeout(Duration::from_secs(10)).unwrap();
-            let done = matches!(event, Event::PaginationFinished(..));
-            send(&mut reader, &mut ctx, &hub, event);
-            if done {
-                break;
+        if cold {
+            loop {
+                let event = events.recv_timeout(Duration::from_secs(10)).unwrap();
+                let done = matches!(event, Event::PaginationFinished(..));
+                send(&mut reader, &mut ctx, &hub, event);
+                if done {
+                    break;
+                }
+            }
+        } else {
+            for event in events.try_iter() {
+                assert!(!matches!(
+                    event,
+                    Event::StartPagination(..) | Event::PaginationFinished(..)
+                ));
+                send(&mut reader, &mut ctx, &hub, event);
             }
         }
         let initial = label(&reader, &mut ctx);
         if cold {
             let start = std::time::Instant::now();
             loop {
-                let event = events.recv_timeout(Duration::from_secs(6)).unwrap();
+                let event = events.recv_timeout(Duration::from_secs(11)).unwrap();
                 let expired = matches!(event, Event::EndBookTurnsPreview(..));
                 send(&mut reader, &mut ctx, &hub, event);
                 if expired {
                     break;
                 }
             }
-            assert!(start.elapsed() >= Duration::from_millis(2700));
+            assert!(start.elapsed() >= Duration::from_millis(7700));
         }
         let chapter = label(&reader, &mut ctx);
         send(&mut reader, &mut ctx, &hub, tap.clone());
@@ -183,5 +193,121 @@ fn chapter_mode_previews_new_book_count_then_restores_chapter() {
         assert_eq!(book(&ctx).reader.unwrap().book_turns, None);
         assert!(!ctx.settings.reader.progress_bar.book_turns);
     }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn whole_book_pass_reports_a_long_chapter_before_completion_with_zero_lookahead() {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    let (dir, mut ctx) = fixture("priority-chapter");
+    let path = dir.join("book.epub");
+    let mut archive = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+    let mut add = |name: &str, text: &str| {
+        archive
+            .start_file(name, SimpleFileOptions::default())
+            .unwrap();
+        archive.write_all(text.as_bytes()).unwrap();
+    };
+    add(
+        "META-INF/container.xml",
+        r#"<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>"#,
+    );
+    let mut manifest = String::from(r#"<item id="nav" href="nav.xhtml" properties="nav"/>"#);
+    let mut spine = String::new();
+    for i in 0..10 {
+        manifest.push_str(&format!(r#"<item id="c{i}" href="{i}.xhtml"/>"#));
+        spine.push_str(&format!(r#"<itemref idref="c{i}"/>"#));
+        add(
+            &format!("{i}.xhtml"),
+            "<html><body><p>One page.</p></body></html>",
+        );
+    }
+    add(
+        "book.opf",
+        &format!("<package><manifest>{manifest}</manifest><spine>{spine}</spine></package>"),
+    );
+    add(
+        "nav.xhtml",
+        r#"<html><body><nav epub:type="toc"><ol>
+        <li><a href="0.xhtml">First</a></li><li><a href="7.xhtml">Second</a></li>
+        </ol></nav></body></html>"#,
+    );
+    archive.finish().unwrap();
+
+    assert!(ctx.settings.reader.idle_pagination);
+    ctx.settings.reader.chapter_endpoint_lookahead_files = 0;
+    let (hub, events) = mpsc::channel();
+    let book = ctx.library.list(&dir, None, false).0.remove(0);
+    let mut reader = Reader::new(ctx.fb.rect(), book, &hub, &mut ctx).unwrap();
+    let initial = label(&reader, &mut ctx);
+    let mut started = false;
+    let mut reported = false;
+    loop {
+        let event = events.recv_timeout(Duration::from_secs(10)).unwrap();
+        match &event {
+            Event::StartPagination(..) => {
+                assert!(!started);
+                started = true;
+            }
+            Event::ChapterTurnsReady(_, _, _, turns) => {
+                assert!(started && !reported);
+                assert_eq!(*turns, Some(6));
+                reported = true;
+                send(&mut reader, &mut ctx, &hub, event);
+                assert_ne!(label(&reader, &mut ctx), initial);
+                continue;
+            }
+            Event::PaginationFinished(_, _, index) => {
+                assert!(reported);
+                assert_eq!(index.counts, vec![1; 10]);
+                assert_eq!(index.chapters, Some(vec![0, 7]));
+                send(&mut reader, &mut ctx, &hub, event);
+                break;
+            }
+            _ => (),
+        }
+        send(&mut reader, &mut ctx, &hub, event);
+    }
+    send(&mut reader, &mut ctx, &hub, Event::Back);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn switching_back_to_builtin_serif_reuses_the_opening_layout_and_font() {
+    use plato_core::document::{epub::EpubDocument, Document, Location};
+    use plato_core::settings::DEFAULT_FONT_FAMILY;
+
+    let (dir, _ctx) = fixture("builtin-serif");
+    let mut doc = EpubDocument::new(dir.join("book.epub")).unwrap();
+    doc.set_layout_cache_root(&dir);
+    doc.layout(600, 800, 11.0, 300);
+    let page = Location::Exact(doc.pages_count() - 1);
+    let render = |doc: &mut EpubDocument| doc.pixmap(page.clone(), 1.0, 1).unwrap().0.data;
+    let original = render(&mut doc);
+    doc.flush_layout_cache();
+    for _ in 0..200 {
+        if fs::read_dir(dir.join(".layout-cache"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|d| {
+                fs::read_dir(d.path())
+                    .unwrap()
+                    .flatten()
+                    .any(|e| e.path().extension().is_some_and(|ext| ext == "zst"))
+            })
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    doc.set_font_family("Noto Serif", "fonts");
+    assert!(doc.pending_layout_bytes(page.clone(), &[], 0) > 0);
+    assert!(render(&mut doc) != original);
+    doc.set_font_family(DEFAULT_FONT_FAMILY, "fonts");
+    assert_eq!(doc.pending_layout_bytes(page.clone(), &[], 0), 0);
+    assert!(render(&mut doc) == original);
     fs::remove_dir_all(dir).unwrap();
 }

@@ -10,9 +10,10 @@ use serde::{Deserialize, Serialize};
 use crate::document::html::engine::Page;
 use crate::metadata::TextAlign;
 use crate::helpers::{Fingerprint, Fp};
-use crate::library::FAT32_EPOCH_FILENAME;
+use crate::library::{FAT32_EPOCH_FILENAME, LAYOUT_CACHE_DIRNAME};
 
-use super::AnchorOffsets;
+use super::{AnchorOffsets, PageIndex};
+use crate::document::TocEntry;
 
 mod retention;
 use self::retention::prune;
@@ -59,7 +60,7 @@ impl Drop for Reservation {
 
 enum WriterJob {
     Save(PendingWrite),
-    Finish(PathBuf, bool),
+    Finish(PathBuf),
     Used(DiskCache, u64, u64, bool),
 }
 
@@ -74,9 +75,9 @@ fn budget(free: u64) -> u64 {
 
 // Keep the final scan ordered behind all queued saves, even when the queue
 // is full. The reader never waits for the channel or for filesystem I/O.
-pub(crate) fn finish_library(home: &Path, completed: bool) {
-    let root = home.join(".layout-cache");
-    queue_metadata(WriterJob::Finish(root, completed));
+pub(crate) fn finish_library(home: &Path) {
+    let root = home.join(LAYOUT_CACHE_DIRNAME);
+    queue_metadata(WriterJob::Finish(root));
 }
 
 fn queue_metadata(job: WriterJob) {
@@ -85,9 +86,9 @@ fn queue_metadata(job: WriterJob) {
     }
 }
 
-fn finish(root: &Path, completed: bool) {
+fn finish(root: &Path) {
     let mut dirty = DIRTY.lock().unwrap_or_else(|e| e.into_inner());
-    if !completed && !dirty.contains(root) { return; }
+    if !dirty.contains(root) { return; }
     if let Ok(free) = available(root) {
         prune(root, budget(free));
         dirty.remove(root);
@@ -174,12 +175,12 @@ impl LayoutKey {
 }
 
 pub fn book_cache_dir(library_home: &Path, fingerprint: Fp) -> PathBuf {
-    library_home.join(".layout-cache").join(fingerprint.to_string())
+    library_home.join(LAYOUT_CACHE_DIRNAME).join(fingerprint.to_string())
 }
 
 pub(super) fn legacy_book_cache_dir(library_home: &Path, book_path: &Path) -> PathBuf {
     let hash = hash_bytes(book_path.as_os_str().as_bytes());
-    library_home.join(".layout-cache").join(format!("{hash:016x}"))
+    library_home.join(LAYOUT_CACHE_DIRNAME).join(format!("{hash:016x}"))
 }
 
 fn path_marker(book_path: &Path) -> String {
@@ -188,7 +189,7 @@ fn path_marker(book_path: &Path) -> String {
 
 /// Remove every cached version of a book, even if its metadata fingerprint changed.
 pub fn remove_book_cache(library_home: &Path, book_path: &Path) -> io::Result<()> {
-    let root = library_home.join(".layout-cache");
+    let root = library_home.join(LAYOUT_CACHE_DIRNAME);
     let legacy = legacy_book_cache_dir(library_home, book_path);
     let marker = path_marker(book_path);
     let path_bytes = book_path.as_os_str().as_bytes();
@@ -206,6 +207,18 @@ pub fn remove_book_cache(library_home: &Path, book_path: &Path) -> io::Result<()
         }
     }
     Ok(())
+}
+
+// A custom TOC can change independently of the layout. Titles and nesting
+// don't affect the set of rendered boundaries.
+fn toc_hash(toc: &[TocEntry]) -> u64 {
+    let mut pending: Vec<_> = toc.iter().collect();
+    let mut locations = Vec::new();
+    while let Some(entry) = pending.pop() {
+        pending.extend(&entry.children);
+        locations.push(&entry.location);
+    }
+    hash_bytes(&bincode::serialize(&locations).expect("serializable TOC locations"))
 }
 
 fn hash_bytes(bytes: &[u8]) -> u64 {
@@ -247,7 +260,7 @@ fn writer() -> &'static SyncSender<WriterJob> {
         std::thread::spawn(move || {
             while let Ok(message) = receiver.recv() {
                 let job = match message {
-                    WriterJob::Finish(root, completed) => { finish(&root, completed); continue; },
+                    WriterJob::Finish(root) => { finish(&root); continue; },
                     WriterJob::Used(disk, id, when, opening) => {
                         if let Err(error) = disk.mark_used(id, when, opening) {
                             eprintln!("Cannot update EPUB cache history: {error}");
@@ -354,37 +367,61 @@ impl DiskCache {
         self.directory.join(format!("{:016x}.counts", key.id()))
     }
 
-    pub(super) fn read_counts(&self, key: &LayoutKey, len: usize) -> Option<Vec<usize>> {
-        let path = self.counts_path(key);
-        let bytes = len.checked_mul(4)?.checked_add(16)?;
-        let mut file = File::open(path).ok()?;
-        if file.metadata().ok()?.len() != bytes as u64 { return None; }
+    // Old indexes end after the counts and checksum. New ones insert the
+    // effective TOC fingerprint and sorted, zero-based screens before the checksum.
+    pub(super) fn read_counts(&self, key: &LayoutKey, len: usize, toc: &[TocEntry]) -> Option<PageIndex> {
+        let mut file = File::open(self.counts_path(key)).ok()?;
+        let bytes = usize::try_from(file.metadata().ok()?.len()).ok()?;
+        let end = len.checked_mul(4)?.checked_add(8)?;
+        let extra = bytes.checked_sub(end.checked_add(8)?)?;
+        if extra != 0 && (!(8..=4 * 1024 * 1024).contains(&extra) || extra % 4 != 0) {
+            return None;
+        }
         let mut data = vec![0; bytes];
         std::io::Read::read_exact(&mut file, &mut data).ok()?;
         let (body, check) = data.split_at(bytes - 8);
         if body[..8] != key.id().to_le_bytes() || check != hash_bytes(body).to_le_bytes() {
             return None;
         }
-        let counts: Vec<_> = body[8..].chunks_exact(4)
-            .map(|n| u32::from_le_bytes(n.try_into().unwrap()) as usize).collect();
+        let decode = |bytes: &[u8]| bytes.chunks_exact(4)
+            .map(|n| u32::from_le_bytes(n.try_into().unwrap()) as usize).collect::<Vec<_>>();
+        let counts = decode(&body[8..end]);
         if counts.contains(&0) { return None; }
-        Some(counts)
+        let total = counts.iter().copied().try_fold(0usize, usize::checked_add)?;
+        let chapters = if extra > 0 && body[end..end+8] == toc_hash(toc).to_le_bytes() {
+            let starts = decode(&body[end+8..]);
+            if starts.last().is_some_and(|&n| n >= total) || starts.windows(2).any(|w| w[0] >= w[1]) {
+                return None;
+            }
+            Some(starts)
+        } else { None };
+        Some(PageIndex { counts, chapters })
     }
 
-    pub(super) fn write_counts(&self, key: &LayoutKey, counts: &[usize]) -> io::Result<()> {
+    pub(super) fn write_counts(&self, key: &LayoutKey, index: &PageIndex, toc: &[TocEntry]) -> io::Result<()> {
         let mut data = key.id().to_le_bytes().to_vec();
-        for &count in counts {
+        for &count in &index.counts {
             data.extend_from_slice(&u32::try_from(count).map_err(io::Error::other)?.to_le_bytes());
         }
+        if let Some(starts) = &index.chapters {
+            data.extend_from_slice(&toc_hash(toc).to_le_bytes());
+            for &screen in starts {
+                data.extend_from_slice(&u32::try_from(screen).map_err(io::Error::other)?.to_le_bytes());
+            }
+        }
         data.extend_from_slice(&hash_bytes(&data).to_le_bytes());
-        let _guard = DIRTY.lock().unwrap_or_else(|e| e.into_inner());
+        let mut dirty = DIRTY.lock().unwrap_or_else(|e| e.into_inner());
         if FileStamp::read(&self.book_path)? != self.book_stamp {
-            return Err(io::Error::other("book changed while open"));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "book changed while open"));
         }
         let seq = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let temp = self.directory.join(format!("counts.{}.{seq}.tmp", std::process::id()));
         let result = fs::write(&temp, data).and_then(|_| fs::rename(&temp, self.counts_path(key)));
-        if result.is_err() { fs::remove_file(temp).ok(); }
+        if result.is_ok() {
+            dirty.insert(self.directory.parent().unwrap().to_owned());
+        } else {
+            fs::remove_file(temp).ok();
+        }
         result
     }
 
@@ -431,7 +468,7 @@ impl DiskCache {
         let root = self.directory.parent().unwrap();
         let mut dirty = DIRTY.lock().unwrap_or_else(|e| e.into_inner());
         if FileStamp::read(&self.book_path)? != self.book_stamp {
-            return Err(io::Error::other("book changed while open"));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "book changed while open"));
         }
         // A foreground miss can race a background build. The first published
         // entry wins, without paying for a second compression and write.
@@ -441,7 +478,7 @@ impl DiskCache {
         // Leave room for a maximum-sized entry and 8 MiB of other writes.
         if available(root)? < MAX_SPINE_BYTES + 8 * 1024 * 1024 {
             dirty.insert(root.to_owned());
-            return Err(io::Error::other("low disk space, skipping layout cache write"));
+            return Err(io::Error::new(io::ErrorKind::StorageFull, "low disk space, skipping layout cache write"));
         }
         self.ensure_marker()?;
         let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -451,20 +488,23 @@ impl DiskCache {
             let mut encoder = zstd::stream::Encoder::new(file, 1)?;
             let entry = SpineRef { key, index, spine_path, spine_size, pages, anchors, content_starts };
             bincode::DefaultOptions::new().with_fixint_encoding().serialize_into(&mut encoder, &entry)
-                .map_err(io::Error::other)?;
+                .map_err(|error| match *error {
+                    bincode::ErrorKind::Io(error) => error,
+                    other => io::Error::new(io::ErrorKind::InvalidData, other),
+                })?;
             encoder.flush()?;
             let file = encoder.finish()?;
             let bytes = file.metadata()?.len();
             if bytes > MAX_SPINE_BYTES {
-                return Err(io::Error::other("layout cache entry exceeds size limit"));
+                return Err(io::Error::new(io::ErrorKind::FileTooLarge, "layout cache entry exceeds size limit"));
             }
             if FileStamp::read(&self.book_path)? != self.book_stamp {
-                return Err(io::Error::other("book changed while cache was written"));
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "book changed while cache was written"));
             }
             fs::rename(&temp, &path)?;
             if FileStamp::read(&self.book_path).ok().as_ref() != Some(&self.book_stamp) {
                 fs::remove_file(&path).ok();
-                return Err(io::Error::other("book changed after cache was written"));
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "book changed after cache was written"));
             }
             dirty.insert(root.to_owned());
             Ok(bytes)
