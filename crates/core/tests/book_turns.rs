@@ -1,5 +1,6 @@
 use plato_core::battery::FakeBattery;
 use plato_core::context::Context;
+use plato_core::device::CURRENT_DEVICE;
 use plato_core::font::Fonts;
 use plato_core::framebuffer::Pixmap;
 use plato_core::frontlight::LightLevels;
@@ -7,7 +8,9 @@ use plato_core::geom::{CycleDir, Point};
 use plato_core::gesture::GestureEvent;
 use plato_core::library::Library;
 use plato_core::settings::{LibraryMode, Settings, Theme};
-use plato_core::view::{reader::Reader, Bus, EntryId, Event, Hub, RenderQueue, View};
+use plato_core::view::{
+    keyboard::Keyboard, reader::Reader, Bus, EntryId, Event, Hub, RenderQueue, View, ViewId,
+};
 use std::{fs, sync::mpsc, time::Duration};
 
 fn send(reader: &mut Reader, context: &mut Context, hub: &Hub, event: Event) {
@@ -147,7 +150,10 @@ fn label(reader: &Reader, ctx: &mut Context) -> Vec<u8> {
 #[test]
 fn chapter_mode_previews_new_book_count_then_restores_chapter() {
     let (dir, mut ctx) = fixture("chapter-preview");
+    ctx.settings.reader.progress_bar.vert_margin = 10;
     let tap = Event::Gesture(GestureEvent::Tap(Point::new(1000, 1420)));
+    // A second tap slightly higher up still belongs to the counter.
+    let higher = Point::new(1000, 1448 - i32::from(CURRENT_DEVICE.dpi) / 4);
     let book = |ctx: &Context| ctx.library.list(&dir, None, false).0.remove(0);
     for cold in [true, false] {
         let (hub, events) = mpsc::channel();
@@ -187,12 +193,58 @@ fn chapter_mode_previews_new_book_count_then_restores_chapter() {
         send(&mut reader, &mut ctx, &hub, tap.clone());
         let whole = label(&reader, &mut ctx);
         assert_ne!(whole, chapter);
-        assert_eq!(initial, if cold { whole } else { chapter });
-        send(&mut reader, &mut ctx, &hub, tap.clone());
+        assert_eq!(&initial, if cold { &whole } else { &chapter });
+        send(
+            &mut reader,
+            &mut ctx,
+            &hub,
+            Event::Gesture(GestureEvent::Tap(higher)),
+        );
+        assert!(!events
+            .try_iter()
+            .any(|e| matches!(e, Event::Toggle(ViewId::GoToPage))));
+        assert_eq!(label(&reader, &mut ctx), chapter);
         send(&mut reader, &mut ctx, &hub, Event::Back);
         assert_eq!(book(&ctx).reader.unwrap().book_turns, None);
         assert!(!ctx.settings.reader.progress_bar.book_turns);
     }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn corner_opens_numeric_keyboard_with_missing_preferred_layout() {
+    let (dir, mut ctx) = fixture("missing-keyboard");
+    ctx.settings.keyboard_layout = "Custom".into();
+    ctx.load_keyboard_layouts();
+    assert!(ctx.keyboard_layouts.contains_key("English"));
+    ctx.keyboard_layouts.remove("Custom");
+    let book = ctx.library.list(&dir, None, false).0.remove(0);
+    let (hub, events) = mpsc::channel();
+    let mut reader = Reader::new(ctx.fb.rect(), book, &hub, &mut ctx).unwrap();
+    send(&mut reader, &mut ctx, &hub, events.recv().unwrap());
+    let corner = Event::Gesture(GestureEvent::Tap(Point::new(1040, 1308)));
+    send(&mut reader, &mut ctx, &hub, corner);
+    for expected in [ViewId::GoToPage, ViewId::GoToPageInput] {
+        let event = events
+            .try_iter()
+            .find(|e| match e {
+                Event::Toggle(id) | Event::Focus(Some(id)) => *id == expected,
+                _ => false,
+            })
+            .unwrap();
+        send(&mut reader, &mut ctx, &hub, event);
+    }
+    assert!(reader.children().iter().any(|child| child.is::<Keyboard>()));
+    assert_eq!(ctx.settings.keyboard_layout, "Custom");
+    send(&mut reader, &mut ctx, &hub, Event::Back);
+
+    // A missing keyboard directory should still allow typing and layout selection.
+    ctx.keyboard_layouts.clear();
+    let mut rect = ctx.fb.rect();
+    let keyboard = Keyboard::new(&mut rect, false, &mut ctx);
+    assert!(!keyboard.children().is_empty());
+    assert!(ctx.keyboard_layouts.contains_key("English"));
+    assert_eq!(ctx.settings.keyboard_layout, "Custom");
     fs::remove_dir_all(dir).unwrap();
 }
 

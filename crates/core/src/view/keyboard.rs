@@ -47,7 +47,15 @@ impl Keyboard {
         let mut children = Vec::new();
         let dpi = CURRENT_DEVICE.dpi;
 
-        let layout = context.keyboard_layouts[&context.settings.keyboard_layout].clone();
+        // A USB update can remove a custom layout while keeping Settings.toml.
+        // Preserve the preference so restoring the file restores the keyboard.
+        let layout = context.keyboard_layouts.get(&context.settings.keyboard_layout)
+            .cloned().unwrap_or_else(|| {
+                context.keyboard_layouts.entry("English".into()).or_insert_with(|| {
+                    serde_json::from_str(include_str!("../../../../keyboard-layouts/english.json"))
+                        .expect("invalid bundled English keyboard")
+                }).clone()
+            });
 
         let mut state = State::default();
 

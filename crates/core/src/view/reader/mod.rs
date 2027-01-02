@@ -4046,12 +4046,15 @@ impl Reader {
         }
         let dpi = CURRENT_DEVICE.dpi;
         let margin = scale_by_dpi(self.progress_bar.vert_margin as f32, dpi) as i32;
-        if point.y < self.rect.max.y - margin - mm_to_px(4.0, dpi).round() as i32 {
+        // Leave room for a fingertip above the baseline. A near miss here
+        // otherwise triggers the south-east corner action (usually Go to page).
+        if point.y < self.rect.max.y - margin - mm_to_px(8.0, dpi).round() as i32 {
             return false;
         }
         let font = font_from_style(fonts, &NORMAL_STYLE, dpi);
         let width = font.x_heights.0 as i32 * 7 +
-            scale_by_dpi(self.progress_bar.horz_margin as f32 + 10.0, dpi) as i32;
+            scale_by_dpi(self.progress_bar.horz_margin as f32, dpi) as i32 +
+            mm_to_px(2.0, dpi).round() as i32;
         point.x >= self.rect.max.x - width
     }
 
