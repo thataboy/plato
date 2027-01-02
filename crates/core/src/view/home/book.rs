@@ -128,13 +128,19 @@ impl View for Book {
                 (x_height, line_height, font.em() as i32)
             };
 
-            let cover_height = 3 * self.rect.height() as i32 / 4;
+            let height = self.rect.height() as i32;
+            let width = self.rect.width() as i32;
+            let content_width = width - padding / 2;
+            let progress_height = scale_by_dpi(PROGRESS_HEIGHT, dpi) as i32;
+            let second_baseline = padding + 2 * line_height + x_height / 2;
+            // Leave a line of clearance around the progress bar even on short rows.
+            let caption_height = second_baseline + 2 * x_height + progress_height;
+            let cover_height = (3 * height / 4).min(height - caption_height).max(0);
 
             if let Some(preview_path) = self.preview_path.as_ref() {
-                let cover_width = 3 * cover_height / 4;
-                if let Some(pixmap) = preview::load(preview_path, cover_width, cover_height,
+                if let Some(pixmap) = preview::load(preview_path, content_width, cover_height,
                     CURRENT_DEVICE.color_samples(), self.cover_image_gamma, inverted_preview, self.cover_image_cache_size) {
-                    let dx = (self.rect.width() as i32 - pixmap.width as i32) / 2;
+                    let dx = (width - pixmap.width as i32) / 2;
                     let dy = (cover_height - pixmap.height as i32) / 2;
                     let pt = pt!(self.rect.min.x + dx,
                                  self.rect.min.y + dy + x_height / 2);
@@ -161,29 +167,31 @@ impl View for Book {
                         self.rect.max.x - (self.rect.width() as i32) / 4,
                         self.rect.min.y,
                         self.rect.max.x - (self.rect.width() as i32) / 4 + cover_height / 10,
-                        self.rect.min.y + cover_height + padding
+                        (self.rect.min.y + cover_height + padding).min(self.rect.max.y)
                     ];
                     fb.draw_rectangle(&rect, GRAY10);
                 },
                 _ => {}
             }
 
-            // Title and author area (bottom 1/4)
-            let text_width = self.rect.width() as i32 - padding / 2;
             let text_x = self.rect.min.x;
             let text_y = self.rect.min.y + cover_height + padding + line_height;
-            let text_y2 = text_y + line_height + x_height / 2;
+            let text_y2 = self.rect.min.y + cover_height + second_baseline;
+            if content_width <= 0 || text_y + x_height / 2 > self.rect.max.y {
+                return;
+            }
+            let second_line_fits = text_y2 + x_height / 2 <= self.rect.max.y;
 
             // Title
             let font = font_from_style(fonts, &MD_TITLE_SMALL, dpi);
             let mut plan = font.plan(&title, None, None);
 
             // If author is empty and title doesn't fit on one line
-            if author.is_empty() && plan.width > text_width {
+            if second_line_fits && author.is_empty() && plan.width > content_width {
                 // Split title into two lines
-                let (index, usable_width) = font.cut_point(&plan, text_width);
+                let (index, usable_width) = font.cut_point(&plan, content_width);
                 let mut plan2 = plan.split_off(index, usable_width);
-                font.crop_right(&mut plan, text_width);
+                font.crop_right(&mut plan, content_width);
 
                 // Render first line
                 let dx = (self.rect.width() as i32 - plan.width) / 2;
@@ -192,32 +200,31 @@ impl View for Book {
 
                 // Crop and render second line
                 font.trim_left(&mut plan2);
-                font.crop_right(&mut plan2, text_width);
+                font.crop_right(&mut plan2, content_width);
                 let dx = (self.rect.width() as i32 - plan2.width) / 2;
                 let pt = pt!(text_x + dx, text_y2);
                 font.render(fb, scheme[1], &plan2, pt);
             } else {
                 // single-line
-                font.crop_right(&mut plan, text_width);
+                font.crop_right(&mut plan, content_width);
                 let dx = (self.rect.width() as i32 - plan.width) / 2;
                 let pt = pt!(text_x + dx, text_y);
                 font.render(fb, scheme[1], &plan, pt);
             }
 
-            let progress_height = scale_by_dpi(PROGRESS_HEIGHT, dpi) as i32;
             let progress_y = self.rect.max.y - progress_height - x_height;
 
             // Author
-            if !author.is_empty() {
+            if second_line_fits && !author.is_empty() {
                 let font = font_from_style(fonts, &MD_AUTHOR_SMALL, dpi);
-                let mut plan = font.plan(author, Some(text_width), None);
-                font.crop_right(&mut plan, text_width);
+                let mut plan = font.plan(author, Some(content_width), None);
+                font.crop_right(&mut plan, content_width);
                 let dx = (self.rect.width() as i32 - plan.width) / 2;
                 let pt = pt!(text_x + dx, text_y2);
                 font.render(fb, scheme[1], &plan, pt);
             }
 
-            if text_y2 + x_height >= progress_y {
+            if text_y2 + x_height > progress_y {
                 // no room for progress bar
                 return;
             }
@@ -226,6 +233,9 @@ impl View for Book {
             if let Status::Reading(progress) = self.info.status() {
                 if let Some(ref reader) = &self.info.reader {
                     let progress_width = self.rect.width() as i32 - padding - 2 * line_height;
+                    if progress_width <= 0 {
+                        return;
+                    }
                     let progress_x = self.rect.min.x + padding;
                     let largest_size = if self.info.identifier.is_empty() {
                         LARGEST_BOOK

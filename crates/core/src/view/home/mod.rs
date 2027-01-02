@@ -109,14 +109,12 @@ impl Home {
                                   Event::Toggle(ViewId::SearchBar),
                                   sort_method.title(),
                                   context);
-        children.push(Box::new(top_bar) as Box<dyn View>);
-
-        let separator = Filler::new(rect![rect.min.x, rect.min.y + small_height - small_thickness,
-                                          rect.max.x, rect.min.y + small_height + big_thickness],
+        let separator = Filler::new(rect![rect.min.x, top_bar.rect().max.y,
+                                          rect.max.x, top_bar.rect().max.y + thickness],
                                     BLACK);
+        let mut y_start = separator.rect().max.y;
+        children.push(Box::new(top_bar) as Box<dyn View>);
         children.push(Box::new(separator) as Box<dyn View>);
-
-        let mut y_start = rect.min.y + small_height + big_thickness;
 
         if context.settings.home.address_bar {
             let addr_bar = AddressBar::new(rect![rect.min.x, y_start,
@@ -149,7 +147,6 @@ impl Home {
                                               rect.max.x, y_start + thickness],
                                         BLACK);
             children.push(Box::new(separator) as Box<dyn View>);
-            y_start += thickness;
             shelf_index += 2;
         }
 
@@ -157,8 +154,12 @@ impl Home {
         let selected_library = context.settings.selected_library;
         let library_settings = &context.settings.libraries[selected_library];
 
-        let mut shelf = Shelf::new(rect![rect.min.x, y_start,
-                                         rect.max.x, rect.max.y - small_height - small_thickness],
+        let bottom_bar_rect = rect![rect.min.x, rect.max.y - small_height + big_thickness,
+                                    rect.max.x, rect.max.y];
+        let separator = Filler::new(rect![rect.min.x, bottom_bar_rect.min.y - thickness,
+                                          rect.max.x, bottom_bar_rect.min.y], BLACK);
+        let mut shelf = Shelf::new(rect![rect.min.x, children[shelf_index-1].rect().max.y,
+                                         rect.max.x, separator.rect().min.y],
                                    library_settings.first_column,
                                    library_settings.library_view);
 
@@ -172,13 +173,9 @@ impl Home {
 
         children.push(Box::new(shelf) as Box<dyn View>);
 
-        let separator = Filler::new(rect![rect.min.x, rect.max.y - small_height - small_thickness,
-                                          rect.max.x, rect.max.y - small_height + big_thickness],
-                                    BLACK);
         children.push(Box::new(separator) as Box<dyn View>);
 
-        let bottom_bar = BottomBar::new(rect![rect.min.x, rect.max.y - small_height + big_thickness,
-                                              rect.max.x, rect.max.y],
+        let bottom_bar = BottomBar::new(bottom_bar_rect,
                                         current_page,
                                         pages_count,
                                         &library_settings.name,
@@ -371,9 +368,6 @@ impl Home {
 
     fn update_shelf(&mut self, was_resized: bool, hub: &Hub, rq: &mut RenderQueue, context: &mut Context) {
         let shelf = self.children[self.shelf_index].as_mut().downcast_mut::<Shelf>().unwrap();
-        if was_resized {
-            shelf.resize();
-        }
         let max_items = shelf.max_items();
 
         if was_resized {
@@ -1770,11 +1764,11 @@ impl View for Home {
                                  rect.max.x, rect.min.y + small_height - small_thickness];
         self.children[0].resize(top_bar_rect, hub, rq, context);
 
-        let separator_rect = rect![rect.min.x, rect.min.y + small_height - small_thickness,
-                                   rect.max.x, rect.min.y + small_height + big_thickness];
+        let top_bar_end = self.children[0].rect().max.y;
+        let separator_rect = rect![rect.min.x, top_bar_end, rect.max.x, top_bar_end + thickness];
         self.children[1].resize(separator_rect, hub, rq, context);
 
-        let mut shelf_min_y = rect.min.y + small_height + big_thickness;
+        let mut shelf_min_y = separator_rect.max.y;
         let mut index = 2;
 
         // Address bar.
@@ -1809,22 +1803,19 @@ impl View for Home {
             self.children[index].resize(rect![rect.min.x, shelf_min_y,
                                               rect.max.x, shelf_min_y + thickness],
                                         hub, rq, context);
-            shelf_min_y += thickness;
         }
 
         // Bottom bar.
         let bottom_bar_index = rlocate::<BottomBar>(self).unwrap();
         index = bottom_bar_index;
 
-        let separator_rect = rect![rect.min.x, rect.max.y - small_height - small_thickness,
-                                   rect.max.x, rect.max.y - small_height + big_thickness];
-        self.children[index-1].resize(separator_rect, hub, rq, context);
-
         let bottom_bar_rect = rect![rect.min.x, rect.max.y - small_height + big_thickness,
                                     rect.max.x, rect.max.y];
         self.children[index].resize(bottom_bar_rect, hub, rq, context);
-
-        let mut shelf_max_y = rect.max.y - small_height - small_thickness;
+        let bottom_bar_start = self.children[index].rect().min.y;
+        let separator_rect = rect![rect.min.x, bottom_bar_start - thickness, rect.max.x, bottom_bar_start];
+        self.children[index-1].resize(separator_rect, hub, rq, context);
+        let mut shelf_max_y = separator_rect.min.y;
 
         if index - self.shelf_index > 2 {
             index -= 2;
@@ -1850,12 +1841,12 @@ impl View for Home {
                                                   sp_rect.max.y + small_height - thickness],
                                             hub, rq, context);
                 self.children[index-1].resize(sp_rect, hub, rq, context);
-                shelf_max_y -= small_height;
+                shelf_max_y -= self.children[index].rect().height() as i32 + sp_rect.height() as i32;
             }
         }
 
         // Shelf.
-        let shelf_rect = rect![rect.min.x, shelf_min_y,
+        let shelf_rect = rect![rect.min.x, self.children[self.shelf_index-1].rect().max.y,
                                rect.max.x, shelf_max_y];
         self.children[self.shelf_index].resize(shelf_rect, hub, rq, context);
 
